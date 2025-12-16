@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::bitwise_stream::BitwiseSortMergeJoinStream;
 use super::materializing_stream::MaterializingSortMergeJoinStream;
 use super::metrics::SortMergeJoinMetrics;
+use crate::coop::make_cooperative;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::expressions::PhysicalSortExpr;
 use crate::joins::utils::{
@@ -606,13 +607,13 @@ impl ExecutionPlan for SortMergeJoinExec {
         )?;
 
         let Some(projection) = self.projection.clone() else {
-            return Ok(joined);
+            return Ok(make_cooperative(joined));
         };
         let schema = self.schema();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             joined.map(move |batch| Ok(batch?.project(&projection)?)),
-        )))
+        ))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

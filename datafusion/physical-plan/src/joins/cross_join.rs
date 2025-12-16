@@ -12,6 +12,7 @@ use super::utils::{
     BuildProbeJoinMetrics, OnceAsync, OnceFut, adjust_right_output_partitioning,
     reorder_output_after_swap,
 };
+use crate::coop::cooperative;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::projection::{
@@ -393,11 +394,11 @@ impl ExecutionPlan for CrossJoinExec {
         let stream =
             async_try_stream(|mut emitter| async move { state.join(&mut emitter).await });
 
-        Ok(Box::pin(ObservedStream::new(
+        Ok(Box::pin(cooperative(ObservedStream::new(
             Box::pin(RecordBatchStreamAdapter::new(schema, stream)),
             baseline_metrics,
             None,
-        )))
+        ))))
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
