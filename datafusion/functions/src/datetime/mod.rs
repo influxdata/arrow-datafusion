@@ -42,14 +42,11 @@ make_udf_function!(to_local_time::ToLocalTimeFunc, to_local_time);
 make_udf_function!(to_time::ToTimeFunc, to_time);
 make_udf_function!(to_unixtime::ToUnixtimeFunc, to_unixtime);
 make_udf_function_with_config!(from_unixtime::FromUnixtimeFunc, from_unixtime);
-make_udf_function_with_config!(to_timestamp::ToTimestampFunc, to_timestamp);
-make_udf_function_with_config!(
-    to_timestamp::ToTimestampSecondsFunc,
-    to_timestamp_seconds
-);
-make_udf_function_with_config!(to_timestamp::ToTimestampMillisFunc, to_timestamp_millis);
-make_udf_function_with_config!(to_timestamp::ToTimestampMicrosFunc, to_timestamp_micros);
-make_udf_function_with_config!(to_timestamp::ToTimestampNanosFunc, to_timestamp_nanos);
+make_udf_function!(to_timestamp::ToTimestampFunc, to_timestamp);
+make_udf_function!(to_timestamp::ToTimestampSecondsFunc, to_timestamp_seconds);
+make_udf_function!(to_timestamp::ToTimestampMillisFunc, to_timestamp_millis);
+make_udf_function!(to_timestamp::ToTimestampMicrosFunc, to_timestamp_micros);
+make_udf_function!(to_timestamp::ToTimestampNanosFunc, to_timestamp_nanos);
 
 // create UDF with config
 make_udf_function_with_config!(now::NowFunc, now);
@@ -110,24 +107,24 @@ pub mod expr_fn {
         args,
     ),(
         to_timestamp,
-        "converts a string and optional formats to a `Timestamp(Nanoseconds, TimeZone)`",
-        @config args,
+        "converts a string and optional formats to a `Timestamp(Nanoseconds, None)`",
+        args,
     ),(
         to_timestamp_seconds,
-        "converts a string and optional formats to a `Timestamp(Seconds, TimeZone)`",
-        @config args,
+        "converts a string and optional formats to a `Timestamp(Seconds, None)`",
+        args,
     ),(
         to_timestamp_millis,
-        "converts a string and optional formats to a `Timestamp(Milliseconds, TimeZone)`",
-        @config args,
+        "converts a string and optional formats to a `Timestamp(Milliseconds, None)`",
+        args,
     ),(
         to_timestamp_micros,
-        "converts a string and optional formats to a `Timestamp(Microseconds, TimeZone)`",
-        @config args,
+        "converts a string and optional formats to a `Timestamp(Microseconds, None)`",
+        args,
     ),(
         to_timestamp_nanos,
-        "converts a string and optional formats to a `Timestamp(Nanoseconds, TimeZone)`",
-        @config args,
+        "converts a string and optional formats to a `Timestamp(Nanoseconds, None)`",
+        args,
     ));
 
     /// Returns a string representation of a date, time, timestamp or duration based
@@ -280,10 +277,10 @@ pub fn functions() -> Vec<Arc<ScalarUDF>> {
         to_local_time(),
         to_time(),
         to_unixtime(),
-        to_timestamp(&config),
-        to_timestamp_seconds(&config),
-        to_timestamp_millis(&config),
-        to_timestamp_micros(&config),
-        to_timestamp_nanos(&config),
+        to_timestamp(),
+        to_timestamp_seconds(),
+        to_timestamp_millis(),
+        to_timestamp_micros(),
+        to_timestamp_nanos(),
     ]
 }

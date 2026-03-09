@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use crate::datetime::common::*;
-use arrow::array::timezone::Tz;
 use arrow::array::{
     Array, Decimal128Array, Float16Array, Float32Array, Float64Array,
     TimestampNanosecondArray,
@@ -13,35 +12,24 @@ use arrow::array::{
 use arrow::datatypes::DataType::*;
 use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
 use arrow::datatypes::{
-    ArrowTimestampType, DECIMAL128_MAX_PRECISION, DataType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    ArrowTimestampType, DECIMAL128_MAX_PRECISION, DataType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
 };
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarType, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use datafusion_macros::user_doc;
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
     description = r#"
-Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000000<TZ>`) in the session time zone. Supports strings,
-integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
-if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. 
-Strings that parse without a time zone are treated as if they are in the
-session time zone, or UTC if no session time zone is set.
-Integers, unsigned integers, and doubles are interpreted as seconds since the unix epoch (`1970-01-01T00:00:00Z`).
+Converts a value to a timestamp (`YYYY-MM-DDT00:00:00Z`). Supports strings, integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00') if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. Integers, unsigned integers, and doubles are interpreted as seconds since the unix epoch (`1970-01-01T00:00:00Z`). Returns the corresponding timestamp.
 
-Note: `to_timestamp` returns `Timestamp(ns, TimeZone)` where the time zone is the session time zone. The supported range
-for integer input is between`-9223372037` and `9223372036`. Supported range for string input is between
-`1677-09-21T00:12:44.0` and `2262-04-11T23:47:16.0`. Please use `to_timestamp_seconds`
-for the input outside of supported bounds.
-
-The session time zone can be set using the statement `SET TIMEZONE = 'desired time zone'`.
-The time zone can be a value like +00:00, 'Europe/London' etc.
+Note: `to_timestamp` returns `Timestamp(ns)`. The supported range for integer input is between `-9223372037` and `9223372036`. Supported range for string input is between `1677-09-21T00:12:44.0` and `2262-04-11T23:47:16.0`. Please use `to_timestamp_seconds` for the input outside of supported bounds.
 "#,
     syntax_example = "to_timestamp(expression[, ..., format_n])",
     sql_example = r#"```sql
@@ -66,34 +54,17 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     ),
     argument(
         name = "format_n",
-        description = r#"
-Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression.
-Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully
-parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL.
-Note: parsing of named timezones (e.g. 'America/New_York') using %Z is
-only supported at the end of the string preceded by a space.
-"#
+        description = "Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression. Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToTimestampFunc {
     signature: Signature,
-    timezone: Option<Arc<str>>,
 }
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
-    description = r#"
-Converts a value to a timestamp (`YYYY-MM-DDT00:00:00<TZ>`) in the session time zone. Supports strings,
-integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
-if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. 
-Strings that parse without a time zone are treated as if they are in the
-session time zone, or UTC if no session time zone is set.
-Integers, unsigned integers, and doubles are interpreted as seconds since the unix epoch (`1970-01-01T00:00:00Z`).
-
-The session time zone can be set using the statement `SET TIMEZONE = 'desired time zone'`.
-The time zone can be a value like +00:00, 'Europe/London' etc.
-"#,
+    description = "Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000Z`). Supports strings, integer, and unsigned integer types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00') if no [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)s are provided. Integers and unsigned integers are interpreted as seconds since the unix epoch (`1970-01-01T00:00:00Z`). Returns the corresponding timestamp.",
     syntax_example = "to_timestamp_seconds(expression[, ..., format_n])",
     sql_example = r#"```sql
 > select to_timestamp_seconds('2023-01-31T09:26:56.123456789-05:00');
@@ -117,34 +88,17 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     ),
     argument(
         name = "format_n",
-        description = r#"
-Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression.
-Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully
-parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL.
-Note: parsing of named timezones (e.g. 'America/New_York') using %Z is
-only supported at the end of the string preceded by a space.
-"#
+        description = "Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression. Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToTimestampSecondsFunc {
     signature: Signature,
-    timezone: Option<Arc<str>>,
 }
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
-    description = r#"
-Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000<TZ>`) in the session time zone. Supports strings,
-integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
-if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. 
-Strings that parse without a time zone are treated as if they are in the
-session time zone, or UTC if no session time zone is set.
-Integers, unsigned integers, and doubles are interpreted as milliseconds since the unix epoch (`1970-01-01T00:00:00Z`).
-
-The session time zone can be set using the statement `SET TIMEZONE = 'desired time zone'`.
-The time zone can be a value like +00:00, 'Europe/London' etc.
-"#,
+    description = "Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000Z`). Supports strings, integer, and unsigned integer types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00') if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. Integers and unsigned integers are interpreted as milliseconds since the unix epoch (`1970-01-01T00:00:00Z`). Returns the corresponding timestamp.",
     syntax_example = "to_timestamp_millis(expression[, ..., format_n])",
     sql_example = r#"```sql
 > select to_timestamp_millis('2023-01-31T09:26:56.123456789-05:00');
@@ -168,34 +122,17 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     ),
     argument(
         name = "format_n",
-        description = r#"
-Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression.
-Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully
-parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL.
-Note: parsing of named timezones (e.g. 'America/New_York') using %Z is
-only supported at the end of the string preceded by a space.
-"#
+        description = "Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression. Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToTimestampMillisFunc {
     signature: Signature,
-    timezone: Option<Arc<str>>,
 }
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
-    description = r#"
-Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000000<TZ>`) in the session time zone. Supports strings,
-integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
-if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. 
-Strings that parse without a time zone are treated as if they are in the
-session time zone, or UTC if no session time zone is set.
-Integers, unsigned integers, and doubles are interpreted as microseconds since the unix epoch (`1970-01-01T00:00:00Z`).
-
-The session time zone can be set using the statement `SET TIMEZONE = 'desired time zone'`.
-The time zone can be a value like +00:00, 'Europe/London' etc.
-"#,
+    description = "Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000000Z`). Supports strings, integer, and unsigned integer types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00') if no [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)s are provided. Integers and unsigned integers are interpreted as microseconds since the unix epoch (`1970-01-01T00:00:00Z`) Returns the corresponding timestamp.",
     syntax_example = "to_timestamp_micros(expression[, ..., format_n])",
     sql_example = r#"```sql
 > select to_timestamp_micros('2023-01-31T09:26:56.123456789-05:00');
@@ -219,33 +156,17 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     ),
     argument(
         name = "format_n",
-        description = r#"
-Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression.
-Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully
-parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL.
-Note: parsing of named timezones (e.g. 'America/New_York') using %Z is
-only supported at the end of the string preceded by a space.
-"#
+        description = "Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression. Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToTimestampMicrosFunc {
     signature: Signature,
-    timezone: Option<Arc<str>>,
 }
 
 #[user_doc(
     doc_section(label = "Time and Date Functions"),
-    description = r#"
-Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000000000<TZ>`) in the session time zone. Supports strings,
-integer, unsigned integer, and double types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00')
-if no [Chrono formats](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) are provided. 
-Strings that parse without a time zone are treated as if they are in the
-session time zone. Integers, unsigned integers, and doubles are interpreted as nanoseconds since the unix epoch (`1970-01-01T00:00:00Z`).
-
-The session time zone can be set using the statement `SET TIMEZONE = 'desired time zone'`.
-The time zone can be a value like +00:00, 'Europe/London' etc.
-"#,
+    description = "Converts a value to a timestamp (`YYYY-MM-DDT00:00:00.000000000Z`). Supports strings, integer, and unsigned integer types as input. Strings are parsed as RFC3339 (e.g. '2023-07-20T05:44:00') if no [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)s are provided. Integers and unsigned integers are interpreted as nanoseconds since the unix epoch (`1970-01-01T00:00:00Z`). Returns the corresponding timestamp.",
     syntax_example = "to_timestamp_nanos(expression[, ..., format_n])",
     sql_example = r#"```sql
 > select to_timestamp_nanos('2023-01-31T09:26:56.123456789-05:00');
@@ -269,61 +190,83 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     ),
     argument(
         name = "format_n",
-        description = r#"
-Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression.
-Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully
-parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL.
-Note: parsing of named timezones (e.g. 'America/New_York') using %Z is
-only supported at the end of the string preceded by a space.
-"#
+        description = "Optional [Chrono format](https://docs.rs/chrono/latest/chrono/format/strftime/index.html) strings to use to parse the expression. Formats will be tried in the order they appear with the first successful one being returned. If none of the formats successfully parse the expression an error will be returned. NULL formats are skipped. If every format is NULL the result is NULL."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ToTimestampNanosFunc {
     signature: Signature,
-    timezone: Option<Arc<str>>,
 }
 
-/// Macro to generate boilerplate constructors and config methods for ToTimestamp* functions.
-/// Generates: Default impl, deprecated new(), new_with_config(), and extracts timezone from ConfigOptions.
-macro_rules! impl_to_timestamp_constructors {
-    ($func:ty) => {
-        impl Default for $func {
-            fn default() -> Self {
-                Self::new_with_config(&ConfigOptions::default())
-            }
-        }
-
-        impl $func {
-            #[deprecated(since = "52.0.0", note = "use `new_with_config` instead")]
-            /// Deprecated constructor retained for backwards compatibility.
-            ///
-            /// Prefer `new_with_config` which allows specifying the
-            /// timezone via [`ConfigOptions`]. This helper now mirrors the
-            /// canonical default offset (None) provided by `ConfigOptions::default()`.
-            pub fn new() -> Self {
-                Self::new_with_config(&ConfigOptions::default())
-            }
-
-            pub fn new_with_config(config: &ConfigOptions) -> Self {
-                Self {
-                    signature: Signature::variadic_any(Volatility::Immutable),
-                    timezone: config
-                        .execution
-                        .time_zone
-                        .as_ref()
-                        .map(|tz| Arc::from(tz.as_str())),
-                }
-            }
-        }
-    };
+impl Default for ToTimestampFunc {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-impl_to_timestamp_constructors!(ToTimestampFunc);
-impl_to_timestamp_constructors!(ToTimestampSecondsFunc);
-impl_to_timestamp_constructors!(ToTimestampMillisFunc);
-impl_to_timestamp_constructors!(ToTimestampMicrosFunc);
-impl_to_timestamp_constructors!(ToTimestampNanosFunc);
+impl ToTimestampFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl Default for ToTimestampSecondsFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToTimestampSecondsFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl Default for ToTimestampMillisFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToTimestampMillisFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl Default for ToTimestampMicrosFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToTimestampMicrosFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl Default for ToTimestampNanosFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToTimestampNanosFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
 
 fn decimal_to_nanoseconds(value: i128, scale: i8) -> Result<i64> {
     let nanos_exponent = 9_i16 - scale as i16;
@@ -387,15 +330,6 @@ fn decimal128_to_timestamp_nanos(
 /// The supported range for integer input is between `-9223372037` and `9223372036`.
 /// Supported range for string input is between `1677-09-21T00:12:44.0` and `2262-04-11T23:47:16.0`.
 /// Please use `to_timestamp_seconds` for the input outside of supported bounds.
-/// Macro to generate the with_updated_config method for ToTimestamp* functions.
-macro_rules! impl_with_updated_config {
-    () => {
-        fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
-            Some(Self::new_with_config(config).into())
-        }
-    };
-}
-
 impl ScalarUDFImpl for ToTimestampFunc {
     fn name(&self) -> &str {
         "to_timestamp"
@@ -405,15 +339,12 @@ impl ScalarUDFImpl for ToTimestampFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Nanosecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(return_type_for(&arg_types[0], Nanosecond))
     }
 
-    impl_with_updated_config!();
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-
+        let args = args.args;
         if args.is_empty() {
             return exec_err!(
                 "to_timestamp function requires 1 or more arguments, got {}",
@@ -426,27 +357,28 @@ impl ScalarUDFImpl for ToTimestampFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
-        let tz = self.timezone.clone();
-
         match args[0].data_type() {
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => args[0]
                 .cast_to(&Timestamp(Second, None), None)?
-                .cast_to(&Timestamp(Nanosecond, tz), None),
-            Null | Timestamp(_, _) => args[0].cast_to(&Timestamp(Nanosecond, tz), None),
+                .cast_to(&Timestamp(Nanosecond, None), None),
+            Null => args[0].cast_to(&Timestamp(Nanosecond, None), None),
+            Timestamp(_, tz) => args[0].cast_to(&Timestamp(Nanosecond, tz), None),
             Float16 => match &args[0] {
                 ColumnarValue::Scalar(ScalarValue::Float16(value)) => {
                     let timestamp_nanos =
                         value.map(|v| (v.to_f64() * 1_000_000_000.0) as i64);
                     Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
                         timestamp_nanos,
-                        tz,
+                        None,
                     )))
                 }
                 ColumnarValue::Array(arr) => {
                     let f16_arr = downcast_arg!(arr, Float16Array);
                     let result: TimestampNanosecondArray =
                         f16_arr.unary(|x| (x.to_f64() * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Array(Arc::new(result.with_timezone_opt(tz))))
+                    Ok(ColumnarValue::Array(Arc::new(
+                        result.with_timezone_opt(None::<Arc<str>>),
+                    )))
                 }
                 _ => exec_err!("Invalid Float16 value for to_timestamp"),
             },
@@ -456,14 +388,16 @@ impl ScalarUDFImpl for ToTimestampFunc {
                         value.map(|v| (v as f64 * 1_000_000_000.0) as i64);
                     Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
                         timestamp_nanos,
-                        tz,
+                        None,
                     )))
                 }
                 ColumnarValue::Array(arr) => {
                     let f32_arr = downcast_arg!(arr, Float32Array);
                     let result: TimestampNanosecondArray =
                         f32_arr.unary(|x| (x as f64 * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Array(Arc::new(result.with_timezone_opt(tz))))
+                    Ok(ColumnarValue::Array(Arc::new(
+                        result.with_timezone_opt(None::<Arc<str>>),
+                    )))
                 }
                 _ => exec_err!("Invalid Float32 value for to_timestamp"),
             },
@@ -472,34 +406,33 @@ impl ScalarUDFImpl for ToTimestampFunc {
                     let timestamp_nanos = value.map(|v| (v * 1_000_000_000.0) as i64);
                     Ok(ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
                         timestamp_nanos,
-                        tz,
+                        None,
                     )))
                 }
                 ColumnarValue::Array(arr) => {
                     let f64_arr = downcast_arg!(arr, Float64Array);
                     let result: TimestampNanosecondArray =
                         f64_arr.unary(|x| (x * 1_000_000_000.0) as i64);
-                    Ok(ColumnarValue::Array(Arc::new(result.with_timezone_opt(tz))))
+                    Ok(ColumnarValue::Array(Arc::new(
+                        result.with_timezone_opt(None::<Arc<str>>),
+                    )))
                 }
                 _ => exec_err!("Invalid Float64 value for to_timestamp"),
             },
             Decimal32(_, _) | Decimal64(_, _) | Decimal256(_, _) => {
                 let arg =
                     args[0].cast_to(&Decimal128(DECIMAL128_MAX_PRECISION, 9), None)?;
-                decimal128_to_timestamp_nanos(&arg, tz)
+                decimal128_to_timestamp_nanos(&arg, None)
             }
-            Decimal128(_, _) => decimal128_to_timestamp_nanos(&args[0], tz),
-            Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampNanosecondType>(
-                &args,
-                "to_timestamp",
-                tz.as_ref(),
-            ),
+            Decimal128(_, _) => decimal128_to_timestamp_nanos(&args[0], None),
+            Utf8View | LargeUtf8 | Utf8 => {
+                to_timestamp_impl::<TimestampNanosecondType>(&args, "to_timestamp")
+            }
             other => {
                 exec_err!("Unsupported data type {other} for function to_timestamp")
             }
         }
     }
-
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -514,15 +447,12 @@ impl ScalarUDFImpl for ToTimestampSecondsFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Second, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(return_type_for(&arg_types[0], Second))
     }
 
-    impl_with_updated_config!();
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-
+        let args = args.args;
         if args.is_empty() {
             return exec_err!(
                 "to_timestamp_seconds function requires 1 or more arguments, got {}",
@@ -535,8 +465,6 @@ impl ScalarUDFImpl for ToTimestampSecondsFunc {
             validate_data_types(&args, "to_timestamp")?;
         }
 
-        let tz = self.timezone.clone();
-
         match args[0].data_type() {
             Null
             | Int8
@@ -547,19 +475,17 @@ impl ScalarUDFImpl for ToTimestampSecondsFunc {
             | UInt16
             | UInt32
             | UInt64
-            | Timestamp(_, _)
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Second, tz), None),
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Second, None), None),
+            Timestamp(_, tz) => args[0].cast_to(&Timestamp(Second, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Second, tz), None),
-            Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampSecondType>(
-                &args,
-                "to_timestamp_seconds",
-                self.timezone.as_ref(),
-            ),
+                .cast_to(&Timestamp(Second, None), None),
+            Utf8View | LargeUtf8 | Utf8 => {
+                to_timestamp_impl::<TimestampSecondType>(&args, "to_timestamp_seconds")
+            }
             other => {
                 exec_err!(
                     "Unsupported data type {} for function to_timestamp_seconds",
@@ -600,15 +526,12 @@ impl ScalarUDFImpl for ToTimestampMillisFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Millisecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(return_type_for(&arg_types[0], Millisecond))
     }
 
-    impl_with_updated_config!();
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-
+        let args = args.args;
         if args.is_empty() {
             return exec_err!(
                 "to_timestamp_millis function requires 1 or more arguments, got {}",
@@ -631,20 +554,17 @@ impl ScalarUDFImpl for ToTimestampMillisFunc {
             | UInt16
             | UInt32
             | UInt64
-            | Timestamp(_, _)
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => {
-                args[0].cast_to(&Timestamp(Millisecond, self.timezone.clone()), None)
-            }
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Millisecond, None), None),
+            Timestamp(_, tz) => args[0].cast_to(&Timestamp(Millisecond, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Millisecond, self.timezone.clone()), None),
+                .cast_to(&Timestamp(Millisecond, None), None),
             Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampMillisecondType>(
                 &args,
                 "to_timestamp_millis",
-                self.timezone.as_ref(),
             ),
             other => {
                 exec_err!(
@@ -686,15 +606,12 @@ impl ScalarUDFImpl for ToTimestampMicrosFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Microsecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(return_type_for(&arg_types[0], Microsecond))
     }
 
-    impl_with_updated_config!();
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-
+        let args = args.args;
         if args.is_empty() {
             return exec_err!(
                 "to_timestamp_micros function requires 1 or more arguments, got {}",
@@ -717,20 +634,17 @@ impl ScalarUDFImpl for ToTimestampMicrosFunc {
             | UInt16
             | UInt32
             | UInt64
-            | Timestamp(_, _)
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => {
-                args[0].cast_to(&Timestamp(Microsecond, self.timezone.clone()), None)
-            }
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Microsecond, None), None),
+            Timestamp(_, tz) => args[0].cast_to(&Timestamp(Microsecond, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Microsecond, self.timezone.clone()), None),
+                .cast_to(&Timestamp(Microsecond, None), None),
             Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampMicrosecondType>(
                 &args,
                 "to_timestamp_micros",
-                self.timezone.as_ref(),
             ),
             other => {
                 exec_err!(
@@ -772,15 +686,12 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(Timestamp(Nanosecond, self.timezone.clone()))
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(return_type_for(&arg_types[0], Nanosecond))
     }
 
-    impl_with_updated_config!();
-
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-
+        let args = args.args;
         if args.is_empty() {
             return exec_err!(
                 "to_timestamp_nanos function requires 1 or more arguments, got {}",
@@ -803,21 +714,17 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
             | UInt16
             | UInt32
             | UInt64
-            | Timestamp(_, _)
             | Decimal32(_, _)
             | Decimal64(_, _)
             | Decimal128(_, _)
-            | Decimal256(_, _) => {
-                args[0].cast_to(&Timestamp(Nanosecond, self.timezone.clone()), None)
-            }
+            | Decimal256(_, _) => args[0].cast_to(&Timestamp(Nanosecond, None), None),
+            Timestamp(_, tz) => args[0].cast_to(&Timestamp(Nanosecond, tz), None),
             Float16 | Float32 | Float64 => args[0]
                 .cast_to(&Int64, None)?
-                .cast_to(&Timestamp(Nanosecond, self.timezone.clone()), None),
-            Utf8View | LargeUtf8 | Utf8 => to_timestamp_impl::<TimestampNanosecondType>(
-                &args,
-                "to_timestamp_nanos",
-                self.timezone.as_ref(),
-            ),
+                .cast_to(&Timestamp(Nanosecond, None), None),
+            Utf8View | LargeUtf8 | Utf8 => {
+                to_timestamp_impl::<TimestampNanosecondType>(&args, "to_timestamp_nanos")
+            }
             other => {
                 exec_err!(
                     "Unsupported data type {} for function to_timestamp_nanos",
@@ -849,6 +756,15 @@ impl ScalarUDFImpl for ToTimestampNanosFunc {
     }
 }
 
+/// Returns the return type for the to_timestamp_* function, preserving
+/// the timezone if it exists.
+fn return_type_for(arg: &DataType, unit: TimeUnit) -> DataType {
+    match arg {
+        Timestamp(_, Some(tz)) => Timestamp(unit, Some(Arc::clone(tz))),
+        _ => Timestamp(unit, None),
+    }
+}
+
 /// The single-argument integer form casts the value to `Timestamp(unit, tz)`
 /// unchanged: one-to-one, order-preserving, and nulls map to nulls.
 /// Strict ordering of the full expression still depends on the input expression.
@@ -859,7 +775,6 @@ fn is_integer_input(input: &[ExprProperties]) -> bool {
 fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
     args: &[ColumnarValue],
     name: &str,
-    timezone: Option<&Arc<str>>,
 ) -> Result<ColumnarValue> {
     let factor = match T::UNIT {
         Second => 1_000_000_000,
@@ -868,29 +783,17 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
         Nanosecond => 1,
     };
 
-    let tz = match timezone {
-        Some(tz) => Some(tz.parse::<Tz>()?),
-        None => None,
-    };
-
     match args.len() {
-        1 => handle::<T, _>(
+        1 => handle::<T, _, T>(
             args,
-            move |s| {
-                string_to_timestamp_nanos_with_timezone(tz.as_ref(), s)
-                    .map(|n| n / factor)
-            },
+            |s| string_to_timestamp_nanos_shim(s).map(|n| n / factor),
             name,
-            &Timestamp(T::UNIT, timezone.cloned()),
         ),
-        n if n >= 2 => handle_multiple::<T, _, _>(
+        n if n >= 2 => handle_multiple::<T, _, T, _>(
             args,
-            move |s, format| {
-                string_to_timestamp_nanos_formatted_with_timezone(tz.as_ref(), s, format)
-            },
+            string_to_timestamp_nanos_formatted,
             |n| n / factor,
             name,
-            &Timestamp(T::UNIT, timezone.cloned()),
         ),
         _ => exec_err!("Unsupported 0 argument count for function {name}"),
     }
@@ -898,104 +801,44 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
 
     use arrow::array::types::Int64Type;
     use arrow::array::{
         Array, PrimitiveArray, TimestampMicrosecondArray, TimestampMillisecondArray,
         TimestampNanosecondArray, TimestampSecondArray,
     };
-    use arrow::array::{
-        ArrayRef, Int64Array, LargeStringArray, StringArray, StringBuilder,
-        StringViewArray,
-    };
+    use arrow::array::{ArrayRef, Int64Array, StringBuilder};
     use arrow::datatypes::{Field, TimeUnit};
-    use chrono::{DateTime, FixedOffset, Utc};
-    use datafusion_common::{DataFusionError, assert_contains};
+    use chrono::Utc;
+    use datafusion_common::config::ConfigOptions;
+    use datafusion_common::{DataFusionError, ScalarValue, assert_contains};
     use datafusion_expr::ScalarFunctionImplementation;
 
     use super::*;
 
     fn to_timestamp(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-        let timezone: Option<Arc<str>> = Some("UTC".into());
-        to_timestamp_impl::<TimestampNanosecondType>(
-            args,
-            "to_timestamp",
-            timezone.as_ref(),
-        )
+        to_timestamp_impl::<TimestampNanosecondType>(args, "to_timestamp")
     }
 
     /// to_timestamp_millis SQL function
     fn to_timestamp_millis(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-        let timezone: Option<Arc<str>> = Some("UTC".into());
-        to_timestamp_impl::<TimestampMillisecondType>(
-            args,
-            "to_timestamp_millis",
-            timezone.as_ref(),
-        )
+        to_timestamp_impl::<TimestampMillisecondType>(args, "to_timestamp_millis")
     }
 
     /// to_timestamp_micros SQL function
     fn to_timestamp_micros(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-        let timezone: Option<Arc<str>> = Some("UTC".into());
-        to_timestamp_impl::<TimestampMicrosecondType>(
-            args,
-            "to_timestamp_micros",
-            timezone.as_ref(),
-        )
+        to_timestamp_impl::<TimestampMicrosecondType>(args, "to_timestamp_micros")
     }
 
     /// to_timestamp_nanos SQL function
     fn to_timestamp_nanos(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-        let timezone: Option<Arc<str>> = Some("UTC".into());
-        to_timestamp_impl::<TimestampNanosecondType>(
-            args,
-            "to_timestamp_nanos",
-            timezone.as_ref(),
-        )
+        to_timestamp_impl::<TimestampNanosecondType>(args, "to_timestamp_nanos")
     }
 
     /// to_timestamp_seconds SQL function
     fn to_timestamp_seconds(args: &[ColumnarValue]) -> Result<ColumnarValue> {
-        let timezone: Option<Arc<str>> = Some("UTC".into());
-        to_timestamp_impl::<TimestampSecondType>(
-            args,
-            "to_timestamp_seconds",
-            timezone.as_ref(),
-        )
-    }
-
-    fn udfs_and_timeunit() -> Vec<(Box<dyn ScalarUDFImpl>, TimeUnit)> {
-        let udfs: Vec<(Box<dyn ScalarUDFImpl>, TimeUnit)> = vec![
-            (
-                Box::new(ToTimestampFunc::new_with_config(&ConfigOptions::default())),
-                Nanosecond,
-            ),
-            (
-                Box::new(ToTimestampSecondsFunc::new_with_config(
-                    &ConfigOptions::default(),
-                )),
-                Second,
-            ),
-            (
-                Box::new(ToTimestampMillisFunc::new_with_config(
-                    &ConfigOptions::default(),
-                )),
-                Millisecond,
-            ),
-            (
-                Box::new(ToTimestampMicrosFunc::new_with_config(
-                    &ConfigOptions::default(),
-                )),
-                Microsecond,
-            ),
-            (
-                Box::new(ToTimestampNanosFunc::new_with_config(
-                    &ConfigOptions::default(),
-                )),
-                Nanosecond,
-            ),
-        ];
-        udfs
+        to_timestamp_impl::<TimestampSecondType>(args, "to_timestamp_seconds")
     }
 
     #[test]
@@ -1010,9 +853,7 @@ mod tests {
 
         string_builder.append_null();
         ts_builder.append_null();
-        // the test helpers above configure "UTC" as the execution timezone
-        let expected = ts_builder.finish().with_timezone("UTC");
-        let expected_timestamps = &expected as &dyn Array;
+        let expected_timestamps = &ts_builder.finish() as &dyn Array;
 
         let string_array =
             ColumnarValue::Array(Arc::new(string_builder.finish()) as ArrayRef);
@@ -1080,9 +921,7 @@ mod tests {
         format3_builder.append_value("%+");
         ts_builder.append_value(1599572549190850000);
 
-        // the test helpers above configure "UTC" as the execution timezone
-        let expected = ts_builder.finish().with_timezone("UTC");
-        let expected_timestamps = &expected as &dyn Array;
+        let expected_timestamps = &ts_builder.finish() as &dyn Array;
 
         let string_array = [
             ColumnarValue::Array(Arc::new(date_string_builder.finish()) as ArrayRef),
@@ -1098,317 +937,6 @@ mod tests {
         } else {
             panic!("Expected a columnar array")
         }
-        Ok(())
-    }
-
-    #[test]
-    fn to_timestamp_respects_execution_timezone() -> Result<()> {
-        let udfs = udfs_and_timeunit();
-
-        let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("-05:00".parse().unwrap());
-
-        let time_zone: Option<Arc<str>> = options
-            .execution
-            .time_zone
-            .as_ref()
-            .map(|tz| Arc::from(tz.as_str()));
-
-        for (udf, time_unit) in udfs {
-            let field = Field::new("arg", Utf8, true).into();
-
-            let args = ScalarFunctionArgs {
-                args: vec![ColumnarValue::Scalar(ScalarValue::Utf8(Some(
-                    "2020-09-08T13:42:29".to_string(),
-                )))],
-                arg_fields: vec![field],
-                number_rows: 1,
-                return_field: Field::new(
-                    "f",
-                    Timestamp(time_unit, Some("-05:00".into())),
-                    true,
-                )
-                .into(),
-                config_options: Arc::new(options.clone()),
-            };
-
-            let result = udf
-                .with_updated_config(&options.clone())
-                .unwrap()
-                .invoke_with_args(args)?;
-            let result = match time_unit {
-                Second => {
-                    let ColumnarValue::Scalar(ScalarValue::TimestampSecond(
-                        Some(value),
-                        tz,
-                    )) = result
-                    else {
-                        panic!("expected scalar timestamp");
-                    };
-
-                    assert_eq!(tz, time_zone);
-
-                    value
-                }
-                Millisecond => {
-                    let ColumnarValue::Scalar(ScalarValue::TimestampMillisecond(
-                        Some(value),
-                        tz,
-                    )) = result
-                    else {
-                        panic!("expected scalar timestamp");
-                    };
-
-                    assert_eq!(tz, time_zone);
-
-                    value
-                }
-                Microsecond => {
-                    let ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(
-                        Some(value),
-                        tz,
-                    )) = result
-                    else {
-                        panic!("expected scalar timestamp");
-                    };
-
-                    assert_eq!(tz, time_zone);
-
-                    value
-                }
-                Nanosecond => {
-                    let ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                        Some(value),
-                        tz,
-                    )) = result
-                    else {
-                        panic!("expected scalar timestamp");
-                    };
-
-                    assert_eq!(tz, time_zone);
-
-                    value
-                }
-            };
-
-            let scale = match time_unit {
-                Second => 1_000_000_000,
-                Millisecond => 1_000_000,
-                Microsecond => 1_000,
-                Nanosecond => 1,
-            };
-
-            let offset = FixedOffset::west_opt(5 * 3600).unwrap();
-            let result = Some(
-                DateTime::<Utc>::from_timestamp_nanos(result * scale)
-                    .with_timezone(&offset)
-                    .to_string(),
-            );
-
-            assert_eq!(result, Some("2020-09-08 13:42:29 -05:00".to_string()));
-        }
-
-        Ok(())
-    }
-
-    /// An array result must be annotated with the same timezone that
-    /// `return_type` advertises, otherwise execution fails when the column is
-    /// materialized. See <https://github.com/apache/datafusion/issues/24632>.
-    #[test]
-    fn to_timestamp_array_respects_execution_timezone() -> Result<()> {
-        let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("-05:00".parse().unwrap());
-
-        // every string array flavor `handle`/`handle_multiple` dispatch on
-        let string_arrays: [fn(Vec<&str>) -> ArrayRef; 3] = [
-            |values| Arc::new(StringArray::from(values)) as ArrayRef,
-            |values| Arc::new(LargeStringArray::from(values)) as ArrayRef,
-            |values| Arc::new(StringViewArray::from(values)) as ArrayRef,
-        ];
-
-        for (udf, time_unit) in udfs_and_timeunit() {
-            let udf = udf.with_updated_config(&options).unwrap();
-            let expected = udf.return_type(&[Utf8])?;
-            assert_eq!(expected, Timestamp(time_unit, Some("-05:00".into())));
-
-            for string_array in string_arrays {
-                // both the single argument and the explicit format overloads
-                for args in [
-                    vec![ColumnarValue::Array(string_array(vec![
-                        "2020-09-08T13:42:29",
-                    ]))],
-                    vec![
-                        ColumnarValue::Array(string_array(vec!["2020-09-08 13:42:29"])),
-                        ColumnarValue::Scalar(ScalarValue::Utf8(Some(
-                            "%Y-%m-%d %H:%M:%S".to_string(),
-                        ))),
-                    ],
-                ] {
-                    let arg_fields = args
-                        .iter()
-                        .map(|arg| Field::new("arg", arg.data_type(), true).into())
-                        .collect();
-                    let result = udf.invoke_with_args(ScalarFunctionArgs {
-                        args,
-                        arg_fields,
-                        number_rows: 1,
-                        return_field: Field::new("f", expected.clone(), true).into(),
-                        config_options: Arc::new(options.clone()),
-                    })?;
-
-                    let ColumnarValue::Array(array) = result else {
-                        panic!("expected an array result");
-                    };
-                    assert_eq!(array.data_type(), &expected);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn to_timestamp_formats_respects_execution_timezone() -> Result<()> {
-        let udfs = udfs_and_timeunit();
-
-        let mut options = ConfigOptions::default();
-        options.execution.time_zone = Some("-05:00".parse().unwrap());
-
-        let time_zone: Option<Arc<str>> = options
-            .execution
-            .time_zone
-            .as_ref()
-            .map(|tz| Arc::from(tz.as_str()));
-
-        let expr_field = Field::new("arg", Utf8, true).into();
-        let format_field: Arc<Field> = Field::new("fmt", Utf8, true).into();
-
-        for (udf, time_unit) in udfs {
-            for (value, format, expected_str) in [
-                (
-                    "2020-09-08 09:42:29 -05:00",
-                    "%Y-%m-%d %H:%M:%S %z",
-                    Some("2020-09-08 09:42:29 -05:00"),
-                ),
-                (
-                    "2020-09-08T13:42:29Z",
-                    "%+",
-                    Some("2020-09-08 08:42:29 -05:00"),
-                ),
-                (
-                    "2020-09-08 13:42:29 UTC",
-                    "%Y-%m-%d %H:%M:%S %Z",
-                    Some("2020-09-08 08:42:29 -05:00"),
-                ),
-                (
-                    "+0000 2024-01-01 12:00:00",
-                    "%z %Y-%m-%d %H:%M:%S",
-                    Some("2024-01-01 07:00:00 -05:00"),
-                ),
-                (
-                    "20200908134229+0100",
-                    "%Y%m%d%H%M%S%z",
-                    Some("2020-09-08 07:42:29 -05:00"),
-                ),
-                (
-                    "2020-09-08+0230 13:42",
-                    "%Y-%m-%d%z %H:%M",
-                    Some("2020-09-08 06:12:00 -05:00"),
-                ),
-            ] {
-                let args = ScalarFunctionArgs {
-                    args: vec![
-                        ColumnarValue::Scalar(ScalarValue::Utf8(Some(value.to_string()))),
-                        ColumnarValue::Scalar(ScalarValue::Utf8(Some(
-                            format.to_string(),
-                        ))),
-                    ],
-                    arg_fields: vec![Arc::clone(&expr_field), Arc::clone(&format_field)],
-                    number_rows: 1,
-                    return_field: Field::new(
-                        "f",
-                        Timestamp(time_unit, Some("-05:00".into())),
-                        true,
-                    )
-                    .into(),
-                    config_options: Arc::new(options.clone()),
-                };
-                let result = udf
-                    .with_updated_config(&options.clone())
-                    .unwrap()
-                    .invoke_with_args(args)?;
-                let result = match time_unit {
-                    Second => {
-                        let ColumnarValue::Scalar(ScalarValue::TimestampSecond(
-                            Some(value),
-                            tz,
-                        )) = result
-                        else {
-                            panic!("expected scalar timestamp");
-                        };
-
-                        assert_eq!(tz, time_zone);
-
-                        value
-                    }
-                    Millisecond => {
-                        let ColumnarValue::Scalar(ScalarValue::TimestampMillisecond(
-                            Some(value),
-                            tz,
-                        )) = result
-                        else {
-                            panic!("expected scalar timestamp");
-                        };
-
-                        assert_eq!(tz, time_zone);
-
-                        value
-                    }
-                    Microsecond => {
-                        let ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(
-                            Some(value),
-                            tz,
-                        )) = result
-                        else {
-                            panic!("expected scalar timestamp");
-                        };
-
-                        assert_eq!(tz, time_zone);
-
-                        value
-                    }
-                    Nanosecond => {
-                        let ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(
-                            Some(value),
-                            tz,
-                        )) = result
-                        else {
-                            panic!("expected scalar timestamp");
-                        };
-
-                        assert_eq!(tz, time_zone);
-
-                        value
-                    }
-                };
-
-                let scale = match time_unit {
-                    Second => 1_000_000_000,
-                    Millisecond => 1_000_000,
-                    Microsecond => 1_000,
-                    Nanosecond => 1,
-                };
-                let offset = FixedOffset::west_opt(5 * 3600).unwrap();
-                let result = Some(
-                    DateTime::<Utc>::from_timestamp_nanos(result * scale)
-                        .with_timezone(&offset)
-                        .to_string(),
-                );
-
-                assert_eq!(result, expected_str.map(|s| s.to_string()));
-            }
-        }
-
         Ok(())
     }
 
@@ -1581,9 +1109,7 @@ mod tests {
     }
 
     fn parse_timestamp_formatted(s: &str, format: &str) -> Result<i64, DataFusionError> {
-        let tz: Tz = "UTC".parse()?;
-        let result =
-            string_to_timestamp_nanos_formatted_with_timezone(Some(&tz), s, format);
+        let result = string_to_timestamp_nanos_formatted(s, format);
         if let Err(e) = &result {
             eprintln!("Error parsing timestamp '{s}' using format '{format}': {e:?}");
         }
@@ -1651,21 +1177,13 @@ mod tests {
     }
 
     #[test]
-    fn test_no_tz() {
+    fn test_tz() {
         let udfs: Vec<Box<dyn ScalarUDFImpl>> = vec![
-            Box::new(ToTimestampFunc::new_with_config(&ConfigOptions::default())),
-            Box::new(ToTimestampSecondsFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampMillisFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampNanosFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
-            Box::new(ToTimestampSecondsFunc::new_with_config(
-                &ConfigOptions::default(),
-            )),
+            Box::new(ToTimestampFunc::new()),
+            Box::new(ToTimestampSecondsFunc::new()),
+            Box::new(ToTimestampMillisFunc::new()),
+            Box::new(ToTimestampNanosFunc::new()),
+            Box::new(ToTimestampSecondsFunc::new()),
         ];
 
         let mut nanos_builder = TimestampNanosecondArray::builder(2);
@@ -1698,7 +1216,7 @@ mod tests {
             for array in arrays {
                 let rt = udf.return_type(&[array.data_type()]).unwrap();
                 let arg_field = Field::new("arg", array.data_type().clone(), true).into();
-                assert!(matches!(rt, Timestamp(_, None)));
+                assert!(matches!(rt, Timestamp(_, Some(_))));
                 let args = ScalarFunctionArgs {
                     args: vec![array.clone()],
                     arg_fields: vec![arg_field],
@@ -1713,7 +1231,7 @@ mod tests {
                     panic!("Expected a columnar array")
                 };
                 let ty = array.data_type();
-                assert!(matches!(ty, Timestamp(_, None)));
+                assert!(matches!(ty, Timestamp(_, Some(_))));
             }
         }
 
@@ -1792,16 +1310,10 @@ mod tests {
         micros_builder.append_value(1599572549190850);
         sec_builder.append_value(1599572549);
 
-        // the test helpers above configure "UTC" as the execution timezone
-        let nanos_expected = nanos_builder.finish().with_timezone("UTC");
-        let millis_expected = millis_builder.finish().with_timezone("UTC");
-        let micros_expected = micros_builder.finish().with_timezone("UTC");
-        let sec_expected = sec_builder.finish().with_timezone("UTC");
-
-        let nanos_expected_timestamps = &nanos_expected as &dyn Array;
-        let millis_expected_timestamps = &millis_expected as &dyn Array;
-        let micros_expected_timestamps = &micros_expected as &dyn Array;
-        let sec_expected_timestamps = &sec_expected as &dyn Array;
+        let nanos_expected_timestamps = &nanos_builder.finish() as &dyn Array;
+        let millis_expected_timestamps = &millis_builder.finish() as &dyn Array;
+        let micros_expected_timestamps = &micros_builder.finish() as &dyn Array;
+        let sec_expected_timestamps = &sec_builder.finish() as &dyn Array;
 
         for (func, time_unit) in funcs {
             // test UTF8
@@ -1844,10 +1356,7 @@ mod tests {
                 .expect("that to_timestamp with format args parsed values without error");
             if let ColumnarValue::Array(parsed_array) = parsed_timestamps {
                 assert_eq!(parsed_array.len(), 1);
-                assert!(matches!(
-                    parsed_array.data_type(),
-                    Timestamp(_, Some(tz)) if tz.as_ref() == "UTC"
-                ));
+                assert!(matches!(parsed_array.data_type(), Timestamp(_, None)));
 
                 match time_unit {
                     Nanosecond => {

@@ -101,7 +101,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     options.execution.time_zone = Some("UTC".parse().unwrap());
     let config_options = Arc::new(options);
 
-    let to_timestamp_udf = to_timestamp(config_options.as_ref());
+    let to_timestamp_udf = to_timestamp();
     let return_field = Field::new(
         "f",
         to_timestamp_udf.return_type(&[DataType::Utf8]).unwrap(),

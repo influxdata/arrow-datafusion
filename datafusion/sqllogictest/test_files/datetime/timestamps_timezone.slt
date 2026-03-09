@@ -1085,7 +1085,7 @@ SET datafusion.execution.time_zone = 'America/Denver'
 query T
 SELECT arrow_typeof(to_timestamp('2024-07-01T12:00:00Z'))
 ----
-Timestamp(ns, "America/Denver")
+Timestamp(ns)
 
 statement ok
 RESET datafusion.execution.time_zone
