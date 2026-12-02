@@ -1542,7 +1542,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     || (when_then_expr.iter().all(|(_, then)| is_bool_lit(then))
                         && when_then_expr.iter().filter(|(_, then)| is_true(then)).count() < 3))
                 && info.is_boolean_type(&when_then_expr[0].1)?
-                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref()) =>
+                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref(), info) =>
             {
                 // String disjunction of all the when predicates encountered so far. Not nullable.
                 let mut filter_expr = lit(false);
@@ -1600,7 +1600,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     .count()
                     < 3
                 && else_expr.as_deref().is_none_or(is_bool_lit)
-                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref()) =>
+                && can_lower_case_to_boolean(&when_then_expr, else_expr.as_deref(), info) =>
             {
                 Transformed::yes(
                     Expr::Case(Case {
@@ -2392,27 +2392,43 @@ fn simplify_inlist_set_operation(
 fn can_lower_case_to_boolean(
     when_then_expr: &[(Box<Expr>, Box<Expr>)],
     else_expr: Option<&Expr>,
+    info: &SimplifyContext,
 ) -> bool {
     when_then_expr
         .iter()
-        .all(|(when, then)| cannot_fail(when) && cannot_fail(then))
-        && else_expr.is_none_or(cannot_fail)
+        .all(|(when, then)| cannot_fail(when, info) && cannot_fail(then, info))
+        && else_expr.is_none_or(|e| cannot_fail(e, info))
 }
 
 /// Whether evaluating `expr` cannot raise an error, whatever the row: columns,
-/// literals, and the null tests, negations, comparisons and Boolean connectives
-/// of such expressions. A regular expression or `LIKE` match qualifies when its
-/// pattern is a literal: a pattern that doesn't compile fails for every row, so
-/// evaluating it on more rows changes no answer. (The simplifier turns anchored
-/// regular expressions into `LIKE`.)
+/// literals, `TRY_CAST`, casts of strings or dictionaries of strings to a
+/// string type, and the null tests, negations, comparisons and Boolean
+/// connectives of such expressions. A regular expression or `LIKE` match
+/// qualifies when its pattern is a literal: a pattern that doesn't compile fails
+/// for every row, so evaluating it on more rows changes no answer. (The
+/// simplifier turns anchored regular expressions into `LIKE`.)
 ///
 /// influx: upstream admits only columns and literals. That keeps CASE in the
 /// expressions an InfluxQL tag predicate plans to,
-/// `CASE WHEN tag IS NULL THEN false ELSE tag = 'a' END`, which then never
-/// simplifies to `tag = 'a'`, so pruning and seeking on the tag don't see it.
-fn cannot_fail(expr: &Expr) -> bool {
+/// `CASE WHEN tag IS NULL THEN false ELSE tag = 'a' END` or, for a regular
+/// expression, `... ELSE CAST(tag AS Utf8) LIKE 'a%' END`, which then never
+/// simplify to `tag = 'a'` or `CAST(tag AS Utf8) LIKE 'a%'`, so pruning and
+/// seeking on the tag don't see them.
+fn cannot_fail(expr: &Expr, info: &SimplifyContext) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(..) => true,
+        Expr::TryCast(TryCast { expr, .. }) => cannot_fail(expr, info),
+        Expr::Cast(Cast { expr, field }) => {
+            let is_string = |t: &DataType| {
+                matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+            };
+            let source_is_string = match info.get_data_type(expr) {
+                Ok(DataType::Dictionary(_, values)) => is_string(&values),
+                Ok(t) => is_string(&t),
+                Err(_) => false,
+            };
+            source_is_string && is_string(field.data_type()) && cannot_fail(expr, info)
+        }
         Expr::IsNull(e)
         | Expr::IsNotNull(e)
         | Expr::IsTrue(e)
@@ -2421,14 +2437,14 @@ fn cannot_fail(expr: &Expr) -> bool {
         | Expr::IsNotTrue(e)
         | Expr::IsNotFalse(e)
         | Expr::IsNotUnknown(e)
-        | Expr::Not(e) => cannot_fail(e),
+        | Expr::Not(e) => cannot_fail(e, info),
         Expr::Like(Like {
             expr,
             pattern,
             escape_char: _,
             negated: _,
             case_insensitive: _,
-        }) => cannot_fail(expr) && matches!(pattern.as_ref(), Expr::Literal(..)),
+        }) => cannot_fail(expr, info) && matches!(pattern.as_ref(), Expr::Literal(..)),
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             Operator::Eq
             | Operator::NotEq
@@ -2439,12 +2455,12 @@ fn cannot_fail(expr: &Expr) -> bool {
             | Operator::IsDistinctFrom
             | Operator::IsNotDistinctFrom
             | Operator::And
-            | Operator::Or => cannot_fail(left) && cannot_fail(right),
+            | Operator::Or => cannot_fail(left, info) && cannot_fail(right, info),
             Operator::RegexMatch
             | Operator::RegexIMatch
             | Operator::RegexNotMatch
             | Operator::RegexNotIMatch => {
-                cannot_fail(left) && matches!(right.as_ref(), Expr::Literal(..))
+                cannot_fail(left, info) && matches!(right.as_ref(), Expr::Literal(..))
             }
             _ => false,
         },
@@ -4386,6 +4402,20 @@ mod tests {
             vec![(Box::new(col("c1").is_null()), Box::new(lit(false)))],
             Some(Box::new(binary_expr(
                 col("c1"),
+                Operator::RegexMatch,
+                lit("^a"),
+            ))),
+        ));
+        let simplified = simplify(simplify(expr));
+        assert!(!matches!(simplified, Expr::Case(_)), "{simplified}");
+
+        // So does a cast of a string to a string type, as InfluxQL puts on a
+        // dictionary-encoded tag it matches against a regular expression.
+        let expr = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("c1").is_null()), Box::new(lit(false)))],
+            Some(Box::new(binary_expr(
+                Expr::Cast(Cast::new(Box::new(col("c1")), DataType::Utf8View)),
                 Operator::RegexMatch,
                 lit("^a"),
             ))),
