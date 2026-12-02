@@ -79,7 +79,12 @@ fn coerce_schema(
     schema: &SchemaRef,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
-    if &input_schema == schema {
+    // influx: a child whose fields match is left as it is even when its
+    // schema-level metadata differs. A projection keeps its input's schema
+    // metadata, so it could never make such a child match: every rebuild of the
+    // union (each `with_new_children`) would wrap the child in another one.
+    // Batches carry no schema-level meaning the union relies on.
+    if &input_schema == schema || input_schema.fields() == schema.fields() {
         return Ok(input);
     }
 
@@ -1416,6 +1421,33 @@ mod tests {
         let coerced = coerce_schema(Arc::clone(&input), &schema_not_null)?;
         assert!(Arc::ptr_eq(&coerced, &input));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_coerce_schema_ignores_schema_metadata() -> Result<()> {
+        // influx: children whose fields match but whose schema-level metadata
+        // differs stay as they are, and rebuilding the union adds nothing.
+        let field = Field::new("a", DataType::Int32, false);
+        let input = |name: &str| -> Result<Arc<dyn ExecutionPlan>> {
+            let schema = Arc::new(Schema::new_with_metadata(
+                vec![field.clone()],
+                Metadata::from([("measurement".to_owned(), name.to_owned())]),
+            ));
+            let input: Arc<dyn ExecutionPlan> =
+                TestMemoryExec::try_new_exec(&[vec![]], schema, None)?;
+            Ok(input)
+        };
+        let (m0, m1) = (input("m0")?, input("m1")?);
+        let mut union: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![Arc::clone(&m0), Arc::clone(&m1)])?;
+        // Each rebuild of a union, as by `with_new_children`, runs `try_new`.
+        for _ in 0..2 {
+            union = UnionExec::try_new(union.children().into_iter().cloned().collect())?;
+        }
+        let children = union.children();
+        assert!(Arc::ptr_eq(children[0], &m0));
+        assert!(Arc::ptr_eq(children[1], &m1));
         Ok(())
     }
 
