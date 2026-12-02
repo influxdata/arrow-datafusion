@@ -2386,17 +2386,70 @@ fn simplify_inlist_set_operation(
 }
 
 /// Conservatively checks the inputs whose evaluation can change when lowering
-/// CASE to AND/OR. [`Expr`] has no general fallibility analysis: only columns and
-/// literals are admitted for all WHEN conditions and branch outputs.
+/// CASE to AND/OR. [`Expr`] has no general fallibility analysis, so only
+/// expressions that cannot fail are admitted for all WHEN conditions and branch
+/// outputs: see [`cannot_fail`].
 fn can_lower_case_to_boolean(
     when_then_expr: &[(Box<Expr>, Box<Expr>)],
     else_expr: Option<&Expr>,
 ) -> bool {
-    let is_leaf = |expr: &Expr| matches!(expr, Expr::Column(_) | Expr::Literal(..));
     when_then_expr
         .iter()
-        .all(|(when, then)| is_leaf(when) && is_leaf(then))
-        && else_expr.is_none_or(is_leaf)
+        .all(|(when, then)| cannot_fail(when) && cannot_fail(then))
+        && else_expr.is_none_or(cannot_fail)
+}
+
+/// Whether evaluating `expr` cannot raise an error, whatever the row: columns,
+/// literals, and the null tests, negations, comparisons and Boolean connectives
+/// of such expressions. A regular expression or `LIKE` match qualifies when its
+/// pattern is a literal: a pattern that doesn't compile fails for every row, so
+/// evaluating it on more rows changes no answer. (The simplifier turns anchored
+/// regular expressions into `LIKE`.)
+///
+/// influx: upstream admits only columns and literals. That keeps CASE in the
+/// expressions an InfluxQL tag predicate plans to,
+/// `CASE WHEN tag IS NULL THEN false ELSE tag = 'a' END`, which then never
+/// simplifies to `tag = 'a'`, so pruning and seeking on the tag don't see it.
+fn cannot_fail(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) | Expr::Literal(..) => true,
+        Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsNotUnknown(e)
+        | Expr::Not(e) => cannot_fail(e),
+        Expr::Like(Like {
+            expr,
+            pattern,
+            escape_char: _,
+            negated: _,
+            case_insensitive: _,
+        }) => cannot_fail(expr) && matches!(pattern.as_ref(), Expr::Literal(..)),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+            | Operator::And
+            | Operator::Or => cannot_fail(left) && cannot_fail(right),
+            Operator::RegexMatch
+            | Operator::RegexIMatch
+            | Operator::RegexNotMatch
+            | Operator::RegexNotIMatch => {
+                cannot_fail(left) && matches!(right.as_ref(), Expr::Literal(..))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Returns expression testing a boolean `expr` for being exactly `true` (not `false` or NULL).
@@ -2544,15 +2597,12 @@ mod tests {
         //     ELSE false
         //   END
         //
-        // Fold the constant conditions, but preserve CASE because the THEN
-        // expression is outside the conservative column/literal subset.
+        // Can be simplified to `i < 5`
         let expr = when(col("i").gt(lit(5)).and(lit(false)), col("i").gt(lit(5)))
             .when(col("i").lt(lit(5)).and(lit(true)), col("i").lt(lit(5)))
             .otherwise(lit(false))
             .unwrap();
-        let expected = when(col("i").lt(lit(5)), col("i").lt(lit(5)))
-            .otherwise(lit(false))
-            .unwrap();
+        let expected = col("i").lt(lit(5));
         assert_eq!(expected, simplifier.simplify(expr).unwrap());
     }
 
@@ -4200,47 +4250,76 @@ mod tests {
             Some(Box::new(lit("ready"))),
         ));
 
-        // Comparisons still fold into literal outputs, but later WHEN conditions must
-        // remain conditional: they are not columns or literals.
-        for (op, value, outputs) in [
-            (
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::Eq,
-                "completed",
-                [false, false, true, false, false, false, false],
-            ),
-            (
+                lit("completed"),
+            )),
+            not_distinct_from(col("c1").eq(lit("completed")), lit(true)).and(
+                distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                    .and(distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+            )
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::NotEq,
-                "completed",
-                [true, true, false, true, true, true, true],
-            ),
-            (
+                lit("completed"),
+            )),
+            distinct_from(col("c1").eq(lit("completed")), lit(true))
+                .or(not_distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                    .or(not_distinct_from(col("c1").eq(lit("scheduled")), lit(true))))
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::Eq,
-                "running",
-                [false, false, false, false, true, false, false],
-            ),
-            (
+                lit("running"),
+            )),
+            not_distinct_from(col("c2"), lit(true)).and(
+                distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                    .and(distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+                    .and(distinct_from(col("c1").eq(lit("completed")), lit(true)))
+                    .and(distinct_from(col("c1").eq(lit("paused")), lit(true)))
+            )
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::Eq,
-                "ready",
-                [false, false, false, false, false, false, true],
-            ),
-            (
+                lit("ready"),
+            )),
+            distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                .and(distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+                .and(distinct_from(col("c1").eq(lit("completed")), lit(true)))
+                .and(distinct_from(col("c1").eq(lit("paused")), lit(true)))
+                .and(distinct_from(col("c2"), lit(true)))
+                .and(distinct_from(
+                    col("c1").eq(lit("invoked")).and(col("c3").gt(lit(0))),
+                    lit(true)
+                ))
+        );
+
+        assert_eq!(
+            simplify(binary_expr(
+                complex_case.clone(),
                 Operator::NotEq,
-                "ready",
-                [true, true, true, true, true, true, false],
-            ),
-        ] {
-            let Expr::Case(mut expected) = complex_case.clone() else {
-                unreachable!()
-            };
-            for ((_, then), value) in expected.when_then_expr.iter_mut().zip(outputs) {
-                **then = lit(value);
-            }
-            expected.else_expr = Some(Box::new(lit(outputs[6])));
-            assert_eq!(
-                simplify(binary_expr(complex_case.clone(), op, lit(value))),
-                Expr::Case(expected)
-            );
-        }
+                lit("ready"),
+            )),
+            not_distinct_from(col("c1").eq(lit("inboxed")), lit(true))
+                .or(not_distinct_from(col("c1").eq(lit("scheduled")), lit(true)))
+                .or(not_distinct_from(col("c1").eq(lit("completed")), lit(true)))
+                .or(not_distinct_from(col("c1").eq(lit("paused")), lit(true)))
+                .or(not_distinct_from(col("c2"), lit(true)))
+                .or(not_distinct_from(
+                    col("c1").eq(lit("invoked")).and(col("c3").gt(lit(0))),
+                    lit(true)
+                ))
+        );
     }
 
     #[test]
@@ -4286,6 +4365,48 @@ mod tests {
     }
 
     #[test]
+    fn simplify_case_lowers_infallible_conditional_expressions() {
+        // influx: an InfluxQL tag predicate `tag = 'a'` reaches the simplifier as
+        // `CASE WHEN tag IS NULL THEN false ELSE tag = 'a' END`. Null tests and
+        // comparisons cannot fail, so the CASE lowers and the predicate reaches
+        // pruning as `tag IS NOT NULL AND tag = 'a'`.
+        let expr = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("c1").is_null()), Box::new(lit(false)))],
+            Some(Box::new(col("c1").eq(lit("a")))),
+        ));
+        assert_eq!(
+            simplify(simplify(expr)),
+            col("c1").is_not_null().and(col("c1").eq(lit("a")))
+        );
+
+        // A regular expression match against a literal pattern cannot fail per row.
+        let expr = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("c1").is_null()), Box::new(lit(false)))],
+            Some(Box::new(binary_expr(
+                col("c1"),
+                Operator::RegexMatch,
+                lit("^a"),
+            ))),
+        ));
+        let simplified = simplify(simplify(expr));
+        assert!(!matches!(simplified, Expr::Case(_)), "{simplified}");
+
+        // A pattern taken from a column can fail per row, so CASE stays.
+        let expr = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(col("c1").is_null()), Box::new(lit(false)))],
+            Some(Box::new(binary_expr(
+                lit("a"),
+                Operator::RegexMatch,
+                col("c1"),
+            ))),
+        ));
+        assert!(matches!(simplify(simplify(expr)), Expr::Case(_)));
+    }
+
+    #[test]
     fn simplify_expr_case_when_then_else() {
         // CASE WHEN c2 != false THEN "ok" == "not_ok" ELSE c2 == true
         // -->
@@ -4326,20 +4447,19 @@ mod tests {
 
         // CASE WHEN ISNULL(c2) THEN true ELSE c2
         // -->
-        // Preserve CASE because the WHEN expression is outside the conservative
-        // column/literal subset.
-        let expected = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(col("c2").is_null()), Box::new(lit(true)))],
-            Some(Box::new(col("c2"))),
-        ));
+        // ISNULL(c2) OR c2
+        //
+        // Need to call simplify 2x due to
+        // https://github.com/apache/datafusion/issues/1160
         assert_eq!(
             simplify(simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c2").is_null()), Box::new(lit(true)),)],
                 Some(Box::new(col("c2"))),
             )))),
-            expected
+            col("c2")
+                .is_null()
+                .or(col("c2").is_not_null().and(col("c2")))
         );
 
         // CASE WHEN c1 then true WHEN c2 then false ELSE true
@@ -4380,21 +4500,29 @@ mod tests {
             col("c1_non_null").or(col("c1_non_null").not().and(col("c2_non_null").not()))
         );
 
-        // Preserve CASE with a non-leaf WHEN condition, with or without ELSE.
-        for expr in [
-            Expr::Case(Case::new(
+        // CASE WHEN c > 0 THEN true END AS c1
+        assert_eq!(
+            simplify(simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c3").gt(lit(0_i64))), Box::new(lit(true)))],
                 None,
-            )),
-            Expr::Case(Case::new(
+            )))),
+            not_distinct_from(col("c3").gt(lit(0_i64)), lit(true)).or(distinct_from(
+                col("c3").gt(lit(0_i64)),
+                lit(true)
+            )
+            .and(lit_bool_null()))
+        );
+
+        // CASE WHEN c > 0 THEN true ELSE false END AS c1
+        assert_eq!(
+            simplify(simplify(Expr::Case(Case::new(
                 None,
                 vec![(Box::new(col("c3").gt(lit(0_i64))), Box::new(lit(true)))],
                 Some(Box::new(lit(false))),
-            )),
-        ] {
-            assert_eq!(simplify(simplify(expr.clone())), expr);
-        }
+            )))),
+            not_distinct_from(col("c3").gt(lit(0_i64)), lit(true))
+        );
     }
 
     #[test]
@@ -4589,6 +4717,22 @@ mod tests {
             Some(Box::new(lit(2))),
         ));
         assert_eq!(simplify(expr.clone()), expr);
+    }
+
+    fn distinct_from(left: impl Into<Expr>, right: impl Into<Expr>) -> Expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(left.into()),
+            op: Operator::IsDistinctFrom,
+            right: Box::new(right.into()),
+        })
+    }
+
+    fn not_distinct_from(left: impl Into<Expr>, right: impl Into<Expr>) -> Expr {
+        Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(left.into()),
+            op: Operator::IsNotDistinctFrom,
+            right: Box::new(right.into()),
+        })
     }
 
     #[test]
