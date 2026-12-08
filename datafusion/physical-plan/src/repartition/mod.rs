@@ -153,6 +153,16 @@ enum RepartitionBatch {
 }
 
 type MaybeBatch = Option<Result<RepartitionBatch>>;
+
+/// Where [`RepartitionExec`] coalesces the small batches it makes for each output partition.
+///
+/// `true`: on the consumer side, in [`PerPartitionStream`], so each output partition's task
+/// coalesces its own batches, as before apache/datafusion#22010. `false`: on the producer
+/// side, in the input task, before the channel.
+///
+/// With few input partitions and many output partitions, producer-side coalescing puts the
+/// work of every output partition on the few input tasks, which then limit the whole plan.
+const COALESCE_ON_CONSUMER: bool = true;
 type InputPartitionsToCurrentPartitionSender = Vec<DistributionSender<MaybeBatch>>;
 type InputPartitionsToCurrentPartitionReceiver = Vec<DistributionReceiver<MaybeBatch>>;
 
@@ -536,13 +546,14 @@ impl RepartitionExecState {
             // Skip in preserve-order mode, where `StreamingMergeBuilder`
             // handles batching, and for unbounded inputs, where a residual
             // batch could otherwise be withheld indefinitely.
-            let shared_coalescer = coalesce_batches.then(|| {
-                SharedCoalescer::new(
-                    input.schema(),
-                    coalescer_batch_size,
-                    num_input_partitions,
-                )
-            });
+            let shared_coalescer =
+                (coalesce_batches && !COALESCE_ON_CONSUMER).then(|| {
+                    SharedCoalescer::new(
+                        input.schema(),
+                        coalescer_batch_size,
+                        num_input_partitions,
+                    )
+                });
 
             channels.insert(
                 partition,
@@ -1824,6 +1835,11 @@ impl ExecutionPlan for RepartitionExec {
                 "Before returning stream in {name}::execute for partition: {partition}"
             );
 
+            // The same condition as the producer-side coalescer in `consume_input_streams`.
+            let coalesce_on_consumer = COALESCE_ON_CONSUMER
+                && !preserve_order
+                && !input.boundedness().is_unbounded();
+
             if preserve_order {
                 // Store streams from all the input partitions:
                 // Each input partition gets its own spill reader to maintain proper FIFO ordering
@@ -1845,6 +1861,7 @@ impl ExecutionPlan for RepartitionExec {
                             Arc::clone(&reservation),
                             spill_stream,
                             1, // Each receiver handles one input partition
+                            None,
                             None,
                         )) as SendableRecordBatchStream
                     })
@@ -1884,6 +1901,7 @@ impl ExecutionPlan for RepartitionExec {
                     spill_stream,
                     num_input_partitions,
                     Some(BaselineMetrics::new(&metrics, partition)),
+                    coalesce_on_consumer.then_some(coalescer_batch_size),
                 )) as SendableRecordBatchStream)
             }
         })
@@ -2509,9 +2527,17 @@ struct PerPartitionStream {
 
     /// Execution metrics (None in preserve-order mode where StreamingMerge owns the metrics)
     baseline_metrics: Option<BaselineMetrics>,
+
+    /// Consumer-side coalescer, see [`COALESCE_ON_CONSUMER`]. None when the batches are
+    /// already coalesced on the producer side, in preserve-order mode and for unbounded inputs.
+    batch_coalescer: Option<LimitedBatchCoalescer>,
+
+    /// The input is exhausted and the coalescer has been finished.
+    coalescer_finished: bool,
 }
 
 impl PerPartitionStream {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
@@ -2520,7 +2546,10 @@ impl PerPartitionStream {
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
         baseline_metrics: Option<BaselineMetrics>,
+        coalescer_batch_size: Option<usize>,
     ) -> Self {
+        let batch_coalescer = coalescer_batch_size
+            .map(|s| LimitedBatchCoalescer::new(Arc::clone(&schema), s, None));
         Self {
             schema,
             receiver,
@@ -2530,6 +2559,50 @@ impl PerPartitionStream {
             state: StreamState::ReadingMemory,
             remaining_partitions: num_input_partitions,
             baseline_metrics,
+            batch_coalescer,
+            coalescer_finished: false,
+        }
+    }
+
+    fn poll_next_and_coalesce(
+        self: &mut Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        coalescer: &mut LimitedBatchCoalescer,
+    ) -> Poll<Option<Result<RecordBatch>>> {
+        let elapsed = self
+            .baseline_metrics
+            .as_ref()
+            .map(|m| m.elapsed_compute().clone());
+
+        loop {
+            if let Some(batch) = coalescer.next_completed_batch() {
+                return Poll::Ready(Some(Ok(batch)));
+            }
+            if self.coalescer_finished {
+                return Poll::Ready(None);
+            }
+
+            let next = match self.poll_next_inner(cx) {
+                Poll::Ready(next) => next,
+                Poll::Pending => return Poll::Pending,
+            };
+            let _timer = elapsed.as_ref().map(|t| t.timer());
+            match next {
+                Some(Ok(batch)) => {
+                    if let Err(err) = coalescer.push_batch(batch) {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+                Some(Err(err)) => {
+                    return Poll::Ready(Some(Err(err)));
+                }
+                None => {
+                    self.coalescer_finished = true;
+                    if let Err(err) = coalescer.finish() {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            }
         }
     }
 
@@ -2625,7 +2698,13 @@ impl Stream for PerPartitionStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        let poll = self.poll_next_inner(cx);
+        let poll = if let Some(mut coalescer) = self.batch_coalescer.take() {
+            let poll = self.poll_next_and_coalesce(cx, &mut coalescer);
+            self.batch_coalescer = Some(coalescer);
+            poll
+        } else {
+            self.poll_next_inner(cx)
+        };
         if let Some(metrics) = &self.baseline_metrics {
             metrics.record_poll(poll)
         } else {
@@ -4480,11 +4559,11 @@ mod tests {
         let input_partitions = vec![partition];
         let partitioning = Partitioning::RoundRobinBatch(4);
 
-        // With `batch_size = 1024` and a single UInt32 column, each
-        // coalesced residual is ~4 KiB. An 8 KiB pool fits one and forces
-        // the rest to spill.
+        // The channel holds the small batches, which are coalesced on the consumer side
+        // (see `COALESCE_ON_CONSUMER`): 2 KiB allows some of them in memory and forces
+        // the others to spill.
         let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(8 * 1024, 1.0)
+            .with_memory_limit(2 * 1024, 1.0)
             .build_arc()?;
 
         let session_config = SessionConfig::new().with_batch_size(1024);
