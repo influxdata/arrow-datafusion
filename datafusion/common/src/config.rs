@@ -1119,6 +1119,12 @@ config_namespace! {
         /// `deferred` sends an output's bundle once its batches report this many bytes.
         pub repartition_coalesce_deferred_max_bytes: ConfigNonZeroUsize, default = non_zero_usize_default(4 * 1024 * 1024)
 
+        /// When true, `BoundedWindowAggExec` in sorted mode evaluates the partitions that
+        /// start and end inside one input batch directly on their row ranges, without
+        /// per-partition buffers or state. Results are unchanged; output batch boundaries
+        /// may differ. Not used when a window state observer is installed.
+        pub window_sorted_evaluate_complete_partitions: bool, default = false
+
         /// Enables the memory-limited fallback for `NestedLoopJoinExec` join
         /// types that emit unmatched left rows in the final output (LEFT, LEFT
         /// SEMI, LEFT ANTI, LEFT MARK, FULL) when the right side has multiple

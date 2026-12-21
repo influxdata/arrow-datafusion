@@ -9,6 +9,7 @@
 
 use std::cmp::{Ordering, min};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -506,17 +507,26 @@ impl ExecutionPlan for BoundedWindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let evaluate_complete_partitions = self.state_observer.is_none()
+            && context
+                .session_config()
+                .options()
+                .execution
+                .window_sorted_evaluate_complete_partitions;
         let input = self.input.execute(partition, context)?;
         let search_mode = self.get_search_algo()?;
-        let stream = Box::pin(BoundedWindowAggStream::new(
-            Arc::clone(&self.schema),
-            self.window_expr.clone(),
-            input,
-            BaselineMetrics::new(&self.metrics, partition),
-            search_mode,
-            partition,
-            self.state_observer.clone(),
-        )?);
+        let stream = Box::pin(
+            BoundedWindowAggStream::new(
+                Arc::clone(&self.schema),
+                self.window_expr.clone(),
+                input,
+                BaselineMetrics::new(&self.metrics, partition),
+                search_mode,
+                partition,
+                self.state_observer.clone(),
+            )?
+            .with_evaluate_complete_partitions(evaluate_complete_partitions),
+        );
         Ok(stream)
     }
 
@@ -664,6 +674,16 @@ trait PartitionSearcher: Send {
     /// Prunes the state.
     fn prune(&mut self, _n_out: usize) {}
 
+    /// Returns the rows of `record_batch` from the start of its second partition to the
+    /// start of its last, when the batch has at least three partitions and no partition
+    /// can receive rows from another batch once a later one starts.
+    fn complete_partitions(
+        &mut self,
+        _record_batch: &RecordBatch,
+    ) -> Result<Option<Vec<Range<usize>>>> {
+        Ok(None)
+    }
+
     /// Marks the partition as done if we are sure that corresponding partition
     /// cannot receive any more values.
     fn mark_partition_end(&self, partition_buffers: &mut PartitionBatches);
@@ -679,24 +699,27 @@ trait PartitionSearcher: Send {
         if record_batch.num_rows() == 0 {
             return Ok(());
         }
+        // Use input_schema for the buffer schema, not `record_batch.schema()`
+        // as it may not have the "correct" schema in terms of output
+        // nullability constraints. For details, see the following issue:
+        // https://github.com/apache/datafusion/issues/9320
+        // Rebuilding the whole batch once lets each partition's slice share it.
+        let schema_batch = if Arc::ptr_eq(&record_batch.schema(), self.input_schema()) {
+            record_batch.clone()
+        } else {
+            RecordBatch::try_new_with_options(
+                Arc::clone(self.input_schema()),
+                record_batch.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(record_batch.num_rows())),
+            )?
+        };
         let partition_batches =
-            self.evaluate_partition_batches(&record_batch, window_expr)?;
+            self.evaluate_partition_batches(&schema_batch, window_expr)?;
         for (partition_row, partition_batch) in partition_batches {
             if let Some(partition_batch_state) = partition_buffers.get_mut(&partition_row)
             {
                 partition_batch_state.extend(&partition_batch)?
             } else {
-                let options = RecordBatchOptions::new()
-                    .with_row_count(Some(partition_batch.num_rows()));
-                // Use input_schema for the buffer schema, not `record_batch.schema()`
-                // as it may not have the "correct" schema in terms of output
-                // nullability constraints. For details, see the following issue:
-                // https://github.com/apache/datafusion/issues/9320
-                let partition_batch = RecordBatch::try_new_with_options(
-                    Arc::clone(self.input_schema()),
-                    partition_batch.columns().to_vec(),
-                    &options,
-                )?;
                 let partition_batch_state =
                     PartitionBatchState::new_with_batch(partition_batch);
                 partition_buffers.insert(partition_row, partition_batch_state);
@@ -1098,6 +1121,29 @@ impl PartitionSearcher for SortedSearch {
             .collect::<Result<Vec<_>>>()
     }
 
+    fn complete_partitions(
+        &mut self,
+        record_batch: &RecordBatch,
+    ) -> Result<Option<Vec<Range<usize>>>> {
+        let partition_columns = self
+            .partition_by_sort_keys
+            .iter()
+            .map(|elem| elem.evaluate_to_sort_column(record_batch))
+            .collect::<Result<Vec<_>>>()?;
+        let partition_columns_ordered =
+            get_at_indices(&partition_columns, &self.ordered_partition_by_indices)?;
+        let mut ranges = evaluate_partition_ranges(
+            record_batch.num_rows(),
+            &partition_columns_ordered,
+        )?;
+        if ranges.len() < 3 {
+            return Ok(None);
+        }
+        ranges.pop();
+        ranges.remove(0);
+        Ok(Some(ranges))
+    }
+
     fn mark_partition_end(&self, partition_buffers: &mut PartitionBatches) {
         // In Sorted case. We can mark all partitions besides last partition as ended.
         // We are sure that those partitions will never receive any values.
@@ -1224,6 +1270,9 @@ pub struct BoundedWindowAggStream {
     /// finalized per-window-expression state for every partition key that is
     /// about to be dropped.
     state_observer: Option<Arc<dyn WindowStateObserver>>,
+    /// Evaluate partitions contained in one input batch on their row ranges, see
+    /// [`PartitionSearcher::complete_partitions`].
+    evaluate_complete_partitions: bool,
 }
 
 impl BoundedWindowAggStream {
@@ -1317,7 +1366,68 @@ impl BoundedWindowAggStream {
             most_recent_row: None,
             partition_idx,
             state_observer,
+            evaluate_complete_partitions: false,
         })
+    }
+
+    fn with_evaluate_complete_partitions(mut self, enabled: bool) -> Self {
+        self.evaluate_complete_partitions = enabled;
+        self
+    }
+
+    /// Feeds `batch` through the buffered path, split around the partitions that start
+    /// and end inside it, which are evaluated directly. Returns the output batches, or
+    /// `None` when `batch` has no such partitions.
+    fn process_complete_partitions(
+        &mut self,
+        batch: &RecordBatch,
+    ) -> Result<Option<Vec<RecordBatch>>> {
+        let Some(ranges) = self.search_mode.complete_partitions(batch)? else {
+            return Ok(None);
+        };
+        let start = ranges[0].start;
+        let end = ranges[ranges.len() - 1].end;
+        let mut outputs = Vec::with_capacity(3);
+
+        // The first partition ends inside this batch, so every buffered partition has ended.
+        self.search_mode.update_partition_batch(
+            &mut self.input_buffer,
+            batch.slice(0, start),
+            &self.window_expr,
+            &mut self.partition_buffers,
+        )?;
+        for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
+            partition_batch_state.is_end = true;
+        }
+        outputs.extend(self.compute_aggregates()?);
+        if self.input_buffer.num_rows() != 0 {
+            return exec_err!("ended window partitions left rows unevaluated");
+        }
+
+        let mut columns = batch
+            .columns()
+            .iter()
+            .map(|column| column.slice(start, end - start))
+            .collect::<Vec<_>>();
+        for expr in &self.window_expr {
+            let results = ranges
+                .iter()
+                .map(|range| expr.evaluate(&batch.slice(range.start, range.len())))
+                .collect::<Result<Vec<_>>>()?;
+            let results = results.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+            columns.push(concat(&results)?);
+        }
+        outputs.push(RecordBatch::try_new(Arc::clone(&self.schema), columns)?);
+
+        self.search_mode.update_partition_batch(
+            &mut self.input_buffer,
+            batch.slice(end, batch.num_rows() - end),
+            &self.window_expr,
+            &mut self.partition_buffers,
+        )?;
+        outputs.extend(self.compute_aggregates()?);
+
+        Ok(Some(outputs))
     }
 
     fn compute_aggregates(&mut self) -> Result<Option<RecordBatch>> {
@@ -1385,6 +1495,19 @@ impl BoundedWindowAggStream {
 
                 if self.search_mode.is_mode_linear() && batch.num_rows() > 0 {
                     self.most_recent_row = Some(get_last_row_batch(&batch)?);
+                }
+                if self.evaluate_complete_partitions
+                    && let Some(mut outputs) = self.process_complete_partitions(&batch)?
+                {
+                    let output = if outputs.len() == 1 {
+                        outputs.pop()
+                    } else {
+                        Some(concat_batches(&self.schema, &outputs)?)
+                    };
+                    if let Some(output) = output {
+                        return Poll::Ready(Some(Ok(output)));
+                    }
+                    return self.poll_next_inner(cx);
                 }
                 self.search_mode.update_partition_batch(
                     &mut self.input_buffer,
@@ -3198,6 +3321,263 @@ mod tests {
         // The whole batch belongs to one partition, so its columns are reused
         // rather than gathered into a new batch.
         assert!(Arc::ptr_eq(result[0].1.column(0), single.column(0)));
+        Ok(())
+    }
+}
+
+/// Partitions evaluated on their ranges by
+/// `datafusion.execution.window_sorted_evaluate_complete_partitions`.
+#[cfg(test)]
+mod complete_partitions_tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, DictionaryArray, Int64Array, RecordBatch};
+    use arrow::compute::{SortOptions, concat_batches};
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
+    use datafusion_common::Result;
+    use datafusion_common::instant::Instant;
+    use datafusion_execution::TaskContext;
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_expr::{
+        WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+    };
+    use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_functions_aggregate::sum::sum_udaf;
+    use datafusion_functions_window::lead_lag::lead_udwf;
+    use datafusion_functions_window::rank::rank_udwf;
+    use datafusion_functions_window::row_number::row_number_udwf;
+    use datafusion_physical_expr::expressions::col;
+    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+
+    use crate::common::collect;
+    use crate::test::TestMemoryExec;
+    use crate::windows::{BoundedWindowAggExec, InputOrderMode, create_window_expr};
+    use crate::{ExecutionPlan, WindowExpr};
+
+    fn task_context(enabled: bool) -> Arc<TaskContext> {
+        let mut config = SessionConfig::new();
+        config
+            .options_mut()
+            .execution
+            .window_sorted_evaluate_complete_partitions = enabled;
+        Arc::new(TaskContext::default().with_session_config(config))
+    }
+
+    fn dictionary(values: impl Iterator<Item = String>) -> ArrayRef {
+        let values = values.collect::<Vec<_>>();
+        let array: DictionaryArray<Int32Type> =
+            values.iter().map(|v| v.as_str()).collect();
+        Arc::new(array)
+    }
+
+    fn exec(
+        schema: &SchemaRef,
+        input: Vec<RecordBatch>,
+        window_expr: impl Fn(&SchemaRef) -> Result<Vec<Arc<dyn WindowExpr>>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let desc = SortOptions {
+            descending: true,
+            nulls_first: false,
+        };
+        let ordering = [
+            PhysicalSortExpr::new(col("k", schema)?, SortOptions::default()),
+            PhysicalSortExpr::new(col("time", schema)?, desc),
+        ];
+        let source = TestMemoryExec::try_new(&[input], Arc::clone(schema), None)?
+            .try_with_sort_information(vec![ordering.into()])?;
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(source)));
+        Ok(Arc::new(BoundedWindowAggExec::try_new(
+            window_expr(schema)?,
+            source,
+            InputOrderMode::Sorted,
+            false,
+        )?))
+    }
+
+    fn schema() -> SchemaRef {
+        let dict =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        Arc::new(Schema::new(vec![
+            Field::new("k", dict.clone(), true),
+            Field::new("time", DataType::Int64, false),
+            Field::new("site", dict.clone(), true),
+            Field::new("status", dict, true),
+            Field::new("value", DataType::Int64, true),
+        ]))
+    }
+
+    /// `rows` sorted by key then time descending, split into batches of `sizes`.
+    fn batches(
+        schema: &SchemaRef,
+        rows: &[(i64, i64)],
+        sizes: &[usize],
+    ) -> Vec<RecordBatch> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for size in sizes.iter().copied().cycle() {
+            if offset == rows.len() {
+                break;
+            }
+            let chunk = &rows[offset..rows.len().min(offset + size)];
+            offset += chunk.len();
+            let k = dictionary(chunk.iter().map(|(k, _)| format!("k{k:06}")));
+            let time: Int64Array = chunk.iter().map(|(_, t)| *t).collect();
+            let site = dictionary(chunk.iter().map(|(k, _)| format!("site{}", k % 5)));
+            let status =
+                dictionary(chunk.iter().map(|(_, t)| format!("status{}", t % 7)));
+            let value: Int64Array = chunk
+                .iter()
+                .map(|(k, t)| (t % 4 != 0).then_some(k + t))
+                .collect();
+            let columns =
+                vec![k, Arc::new(time) as ArrayRef, site, status, Arc::new(value)];
+            out.push(RecordBatch::try_new(Arc::clone(schema), columns).unwrap());
+        }
+        out
+    }
+
+    fn window_exprs(schema: &SchemaRef) -> Result<Vec<Arc<dyn WindowExpr>>> {
+        let partition_by = [col("k", schema)?];
+        let order_by = [PhysicalSortExpr::new(
+            col("time", schema)?,
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        )];
+        let sliding = WindowFrame::new_bounds(
+            WindowFrameUnits::Rows,
+            WindowFrameBound::Preceding(datafusion_common::ScalarValue::UInt64(Some(1))),
+            WindowFrameBound::CurrentRow,
+        );
+        let expr = |def, name: &str, args: Vec<_>, frame| {
+            create_window_expr(
+                &def,
+                name.to_string(),
+                &args,
+                &partition_by,
+                &order_by,
+                Arc::new(frame),
+                Arc::clone(schema),
+                false,
+                false,
+                None,
+            )
+        };
+        Ok(vec![
+            expr(
+                WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+                "row_number",
+                vec![],
+                WindowFrame::new(Some(false)),
+            )?,
+            expr(
+                WindowFunctionDefinition::WindowUDF(rank_udwf()),
+                "rank",
+                vec![],
+                WindowFrame::new(Some(false)),
+            )?,
+            expr(
+                WindowFunctionDefinition::WindowUDF(lead_udwf()),
+                "lead",
+                vec![col("value", schema)?],
+                WindowFrame::new(Some(false)),
+            )?,
+            expr(
+                WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+                "running_sum",
+                vec![col("value", schema)?],
+                WindowFrame::new(Some(false)),
+            )?,
+            expr(
+                WindowFunctionDefinition::AggregateUDF(count_udaf()),
+                "sliding_count",
+                vec![col("value", schema)?],
+                sliding,
+            )?,
+        ])
+    }
+
+    #[tokio::test]
+    async fn matches_buffered_evaluation() -> Result<()> {
+        let schema = schema();
+        // Partition lengths cycle through 1, 2, 3, 1, 7 and 40 rows; time ties every
+        // third row so RANK sees peers.
+        let mut rows = Vec::new();
+        for (key, len) in [1, 2, 3, 1, 7, 40]
+            .into_iter()
+            .cycle()
+            .take(300)
+            .enumerate()
+        {
+            for i in 0..len {
+                rows.push((key as i64, 1_000 - (i as i64 / 3)));
+            }
+        }
+        for sizes in [&[1][..], &[5], &[64], &[3, 50, 1, 200], &[100_000]] {
+            let input = batches(&schema, &rows, sizes);
+            let mut results = Vec::new();
+            for enabled in [false, true] {
+                let plan = exec(&schema, input.clone(), window_exprs)?;
+                let out = collect(plan.execute(0, task_context(enabled))?).await?;
+                results.push(concat_batches(&plan.schema(), &out)?);
+            }
+            assert_eq!(results[0].num_rows(), rows.len(), "sizes {sizes:?}");
+            assert_eq!(results[0], results[1], "sizes {sizes:?}");
+        }
+        Ok(())
+    }
+
+    /// Timing of `ROW_NUMBER() OVER (PARTITION BY k ORDER BY time DESC)` over sorted
+    /// input whose partition key is nearly unique. Run with
+    /// `cargo test --profile release-nonlto -p datafusion-physical-plan --lib -- --ignored near_unique_partitions --nocapture`.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "timing, run by hand"]
+    async fn near_unique_partitions() -> Result<()> {
+        const ROWS: usize = 2_000_000;
+        let mut rows = Vec::with_capacity(ROWS);
+        let mut key = 0_i64;
+        while rows.len() < ROWS {
+            rows.push((key, 2_000_000_000 - key));
+            if key % 20 == 0 && rows.len() < ROWS {
+                rows.push((key, 1_000_000_000 - key));
+            }
+            key += 1;
+        }
+        let schema = schema();
+        let input = batches(&schema, &rows, &[8192]);
+        let row_number = |schema: &SchemaRef| {
+            Ok(vec![create_window_expr(
+                &WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+                "row_number".to_string(),
+                &[],
+                &[col("k", schema)?],
+                &[PhysicalSortExpr::new(
+                    col("time", schema)?,
+                    SortOptions {
+                        descending: true,
+                        nulls_first: false,
+                    },
+                )],
+                Arc::new(WindowFrame::new(Some(false))),
+                Arc::clone(schema),
+                false,
+                false,
+                None,
+            )?])
+        };
+        for enabled in [false, true, false, true, false, true] {
+            let plan = exec(&schema, input.clone(), row_number)?;
+            let start = Instant::now();
+            let out = collect(plan.execute(0, task_context(enabled))?).await?;
+            let elapsed = start.elapsed();
+            assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), ROWS);
+            println!(
+                "complete_partitions={enabled}: {ROWS} rows in {elapsed:?} ({:.2} us/row)",
+                elapsed.as_secs_f64() * 1e6 / ROWS as f64
+            );
+        }
         Ok(())
     }
 }
