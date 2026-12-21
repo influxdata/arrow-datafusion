@@ -84,6 +84,24 @@ pub trait WindowExpr: Send + Sync + Debug {
     /// Evaluate the window function values against the batch
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef>;
 
+    /// Evaluate the window function over each of `partitions`, ascending, adjacent row ranges
+    /// of `batch` that are each a whole window partition, and return the results of all of them
+    /// in one array of `partitions.last().end - partitions[0].start` rows.
+    ///
+    /// The default evaluates each partition's slice of the batch with [`Self::evaluate`].
+    /// Implementations can override it to avoid a batch per partition.
+    fn evaluate_partitions(
+        &self,
+        batch: &RecordBatch,
+        partitions: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let results = partitions
+            .iter()
+            .map(|range| self.evaluate(&batch.slice(range.start, range.len())))
+            .collect::<Result<Vec<_>>>()?;
+        concat_partition_results(&results, &self.field()?)
+    }
+
     /// Evaluate the window function against the batch. This function facilitates
     /// stateful, bounded-memory implementations.
     ///
@@ -617,6 +635,21 @@ pub enum WindowFn {
     /// An aggregate function used as a window function, such as `avg` or
     /// `sum`, which is evaluated via an [`Accumulator`].
     Aggregate(Box<dyn Accumulator>),
+}
+
+/// The results of consecutive partitions as one array.
+pub(crate) fn concat_partition_results(
+    results: &[ArrayRef],
+    field: &FieldRef,
+) -> Result<ArrayRef> {
+    match results {
+        [] => Ok(new_empty_array(field.data_type())),
+        [single] => Ok(Arc::clone(single)),
+        results => {
+            let results = results.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+            Ok(arrow::compute::concat(&results)?)
+        }
+    }
 }
 
 /// Key for IndexMap for each unique partition

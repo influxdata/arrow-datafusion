@@ -1410,12 +1410,7 @@ impl BoundedWindowAggStream {
             .map(|column| column.slice(start, end - start))
             .collect::<Vec<_>>();
         for expr in &self.window_expr {
-            let results = ranges
-                .iter()
-                .map(|range| expr.evaluate(&batch.slice(range.start, range.len())))
-                .collect::<Result<Vec<_>>>()?;
-            let results = results.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-            columns.push(concat(&results)?);
+            columns.push(expr.evaluate_partitions(batch, &ranges)?);
         }
         outputs.push(RecordBatch::try_new(Arc::clone(&self.schema), columns)?);
 
@@ -3536,39 +3531,10 @@ mod complete_partitions_tests {
     #[ignore = "timing, run by hand"]
     async fn near_unique_partitions() -> Result<()> {
         const ROWS: usize = 2_000_000;
-        let mut rows = Vec::with_capacity(ROWS);
-        let mut key = 0_i64;
-        while rows.len() < ROWS {
-            rows.push((key, 2_000_000_000 - key));
-            if key % 20 == 0 && rows.len() < ROWS {
-                rows.push((key, 1_000_000_000 - key));
-            }
-            key += 1;
-        }
         let schema = schema();
-        let input = batches(&schema, &rows, &[8192]);
-        let row_number = |schema: &SchemaRef| {
-            Ok(vec![create_window_expr(
-                &WindowFunctionDefinition::WindowUDF(row_number_udwf()),
-                "row_number".to_string(),
-                &[],
-                &[col("k", schema)?],
-                &[PhysicalSortExpr::new(
-                    col("time", schema)?,
-                    SortOptions {
-                        descending: true,
-                        nulls_first: false,
-                    },
-                )],
-                Arc::new(WindowFrame::new(Some(false))),
-                Arc::clone(schema),
-                false,
-                false,
-                None,
-            )?])
-        };
+        let input = near_unique_input(&schema, ROWS);
         for enabled in [false, true, false, true, false, true] {
-            let plan = exec(&schema, input.clone(), row_number)?;
+            let plan = exec(&schema, input.clone(), row_number_expr)?;
             let start = Instant::now();
             let out = collect(plan.execute(0, task_context(enabled))?).await?;
             let elapsed = start.elapsed();
@@ -3577,6 +3543,104 @@ mod complete_partitions_tests {
                 "complete_partitions={enabled}: {ROWS} rows in {elapsed:?} ({:.2} us/row)",
                 elapsed.as_secs_f64() * 1e6 / ROWS as f64
             );
+        }
+        Ok(())
+    }
+
+    /// `rows` rows sorted by key then time descending, almost every key with one row.
+    fn near_unique_input(schema: &SchemaRef, rows_wanted: usize) -> Vec<RecordBatch> {
+        let mut rows = Vec::with_capacity(rows_wanted);
+        let mut key = 0_i64;
+        while rows.len() < rows_wanted {
+            rows.push((key, 2_000_000_000 - key));
+            if key % 20 == 0 && rows.len() < rows_wanted {
+                rows.push((key, 1_000_000_000 - key));
+            }
+            key += 1;
+        }
+        batches(schema, &rows, &[8192])
+    }
+
+    fn row_number_expr(schema: &SchemaRef) -> Result<Vec<Arc<dyn WindowExpr>>> {
+        Ok(vec![create_window_expr(
+            &WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+            "row_number".to_string(),
+            &[],
+            &[col("k", schema)?],
+            &[PhysicalSortExpr::new(
+                col("time", schema)?,
+                SortOptions {
+                    descending: true,
+                    nulls_first: false,
+                },
+            )],
+            Arc::new(WindowFrame::new(Some(false))),
+            Arc::clone(schema),
+            false,
+            false,
+            None,
+        )?])
+    }
+
+    /// [`near_unique_partitions`] on N streams at once, one thread each, over clones of the
+    /// same batches: as the partitions of one query, they share the schema and the dictionary
+    /// values. Per-row cost should not rise with N. Run with
+    /// `cargo test --profile release-nonlto -p datafusion-physical-plan --lib -- --ignored near_unique_partitions_concurrent --nocapture`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn near_unique_partitions_concurrent() -> Result<()> {
+        const ROWS: usize = 1_000_000;
+        let schema = schema();
+        let input = near_unique_input(&schema, ROWS);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        for enabled in [false, true] {
+            let mut counts = vec![1, 2, 4, 8, cores];
+            counts.retain(|n| *n <= cores);
+            counts.dedup();
+            for streams in counts {
+                let barrier = Arc::new(std::sync::Barrier::new(streams));
+                let mut elapsed = std::thread::scope(|scope| {
+                    let handles = (0..streams)
+                        .map(|_| {
+                            let plan = exec(&schema, input.clone(), row_number_expr)
+                                .expect("plan");
+                            let barrier = Arc::clone(&barrier);
+                            scope.spawn(move || {
+                                let runtime =
+                                    tokio::runtime::Builder::new_current_thread()
+                                        .build()
+                                        .expect("runtime");
+                                barrier.wait();
+                                let start = Instant::now();
+                                let out = runtime
+                                    .block_on(collect(
+                                        plan.execute(0, task_context(enabled))
+                                            .expect("execute"),
+                                    ))
+                                    .expect("collect");
+                                let elapsed = start.elapsed();
+                                assert_eq!(
+                                    out.iter().map(|b| b.num_rows()).sum::<usize>(),
+                                    ROWS
+                                );
+                                elapsed
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("stream"))
+                        .collect::<Vec<_>>()
+                });
+                elapsed.sort();
+                let per_row =
+                    |d: std::time::Duration| d.as_secs_f64() * 1e6 / ROWS as f64;
+                println!(
+                    "complete_partitions={enabled} streams={streams}: us/row per stream median {:.3}, slowest {:.3}",
+                    per_row(elapsed[elapsed.len() / 2]),
+                    per_row(elapsed[elapsed.len() - 1]),
+                );
+            }
         }
         Ok(())
     }

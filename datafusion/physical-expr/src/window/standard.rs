@@ -5,10 +5,13 @@
 //! Physical exec for standard window function expressions.
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
-use crate::window::window_expr::{WindowEvalContext, WindowFn, get_orderby_values};
+use crate::window::window_expr::{
+    WindowEvalContext, WindowFn, concat_partition_results, get_orderby_values,
+};
 use crate::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 use crate::{EquivalenceProperties, PhysicalExpr};
 
@@ -17,8 +20,8 @@ use arrow::datatypes::FieldRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_common::{Result, ScalarValue};
-use datafusion_expr::WindowFrame;
 use datafusion_expr::window_state::{WindowAggState, WindowFrameContext};
+use datafusion_expr::{PartitionEvaluator, WindowFrame};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 /// A window expr that takes the form of a [`StandardWindowFunctionExpr`].
@@ -31,6 +34,33 @@ pub struct StandardWindowExpr {
 }
 
 impl StandardWindowExpr {
+    /// Evaluate a function that uses its window frame over `values`: its `n_args` arguments,
+    /// then the ORDER BY columns, of one partition of `num_rows` rows.
+    fn evaluate_frames(
+        &self,
+        mut evaluator: Box<dyn PartitionEvaluator>,
+        values: &[ArrayRef],
+        n_args: usize,
+        num_rows: usize,
+    ) -> Result<ArrayRef> {
+        let sort_options = self.order_by.iter().map(|o| o.options).collect();
+        let order_bys = &values[n_args..];
+        let mut window_frame_ctx =
+            WindowFrameContext::new(Arc::clone(&self.window_frame), sort_options);
+        let mut ranges = Vec::with_capacity(num_rows);
+        // We iterate on each row to calculate its window frame range
+        for idx in 0..num_rows {
+            let range = window_frame_ctx.calculate_range(
+                order_bys,
+                ranges.last().unwrap_or(&(0..0)),
+                num_rows,
+                idx,
+            )?;
+            ranges.push(range);
+        }
+        evaluator.evaluate_ranges(values, &ranges)
+    }
+
     /// create a new standard window function expression
     pub fn new(
         expr: Arc<dyn StandardWindowFunctionExpr>,
@@ -102,28 +132,10 @@ impl WindowExpr for StandardWindowExpr {
         let mut evaluator = self.expr.create_evaluator()?;
         let num_rows = batch.num_rows();
         if evaluator.uses_window_frame() {
-            let sort_options = self.order_by.iter().map(|o| o.options).collect();
-            let mut ranges = Vec::with_capacity(num_rows);
-
             let mut values = self.evaluate_args(batch)?;
-            let order_bys = get_orderby_values(self.order_by_columns(batch)?);
             let n_args = values.len();
-            values.extend(order_bys);
-            let order_bys_ref = &values[n_args..];
-
-            let mut window_frame_ctx =
-                WindowFrameContext::new(Arc::clone(&self.window_frame), sort_options);
-            // We iterate on each row to calculate its window frame range
-            for idx in 0..num_rows {
-                let range = window_frame_ctx.calculate_range(
-                    order_bys_ref,
-                    ranges.last().unwrap_or(&(0..0)),
-                    num_rows,
-                    idx,
-                )?;
-                ranges.push(range);
-            }
-            evaluator.evaluate_ranges(&values, &ranges)
+            values.extend(get_orderby_values(self.order_by_columns(batch)?));
+            self.evaluate_frames(evaluator, &values, n_args, num_rows)
         } else if evaluator.include_rank() {
             let columns = self.order_by_columns(batch)?;
             let sort_partition_points = evaluate_partition_ranges(num_rows, &columns)?;
@@ -132,6 +144,90 @@ impl WindowExpr for StandardWindowExpr {
             let values = self.evaluate_args(batch)?;
             evaluator.evaluate_all(&values, num_rows)
         }
+    }
+
+    /// Evaluates the arguments, and the ORDER BY columns where the function ranks, once over
+    /// the rows of all `partitions`; each partition then gets only a fresh evaluator and its
+    /// row offsets, with no batch, and no slice unless the function has arguments or a frame.
+    fn evaluate_partitions(
+        &self,
+        batch: &RecordBatch,
+        partitions: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let (Some(first), Some(last)) = (partitions.first(), partitions.last()) else {
+            return Ok(new_empty_array(self.expr.field()?.data_type()));
+        };
+        let span_start = first.start;
+        let span = batch.slice(span_start, last.end - span_start);
+        let local =
+            |range: &Range<usize>| range.start - span_start..range.end - span_start;
+
+        let probe = self.expr.create_evaluator()?;
+        let results = if probe.uses_window_frame() {
+            let mut values = self.evaluate_args(&span)?;
+            let n_args = values.len();
+            values.extend(get_orderby_values(self.order_by_columns(&span)?));
+            partitions
+                .iter()
+                .map(|range| {
+                    let range = local(range);
+                    let values = values
+                        .iter()
+                        .map(|v| v.slice(range.start, range.len()))
+                        .collect::<Vec<_>>();
+                    self.evaluate_frames(
+                        self.expr.create_evaluator()?,
+                        &values,
+                        n_args,
+                        range.len(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else if probe.include_rank() {
+            // Peer groups of the whole span, cut at partition boundaries, are the peer
+            // groups of each partition.
+            let columns = self.order_by_columns(&span)?;
+            let peers = evaluate_partition_ranges(span.num_rows(), &columns)?;
+            let mut next_peer = 0;
+            let mut partition_peers = Vec::new();
+            partitions
+                .iter()
+                .map(|range| {
+                    let range = local(range);
+                    partition_peers.clear();
+                    while next_peer < peers.len() && peers[next_peer].start < range.end {
+                        let peer = &peers[next_peer];
+                        partition_peers.push(
+                            peer.start.max(range.start) - range.start
+                                ..peer.end.min(range.end) - range.start,
+                        );
+                        if peer.end > range.end {
+                            break;
+                        }
+                        next_peer += 1;
+                    }
+                    self.expr
+                        .create_evaluator()?
+                        .evaluate_all_with_rank(range.len(), &partition_peers)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let values = self.evaluate_args(&span)?;
+            partitions
+                .iter()
+                .map(|range| {
+                    let range = local(range);
+                    let values = values
+                        .iter()
+                        .map(|v| v.slice(range.start, range.len()))
+                        .collect::<Vec<_>>();
+                    self.expr
+                        .create_evaluator()?
+                        .evaluate_all(&values, range.len())
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        concat_partition_results(&results, &self.expr.field()?)
     }
 
     /// Evaluate the window function against the batch. This function facilitates
