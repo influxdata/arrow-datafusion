@@ -49,7 +49,7 @@ use datafusion_common::{
 use datafusion_common::{Result, not_impl_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryConsumer;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, RangePartitioning};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
@@ -74,8 +74,12 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use log::trace;
 use parking_lot::Mutex;
 
+mod coalesce_strategy;
 mod distributor_channels;
 mod range;
+
+use coalesce_strategy::{CoalesceMode, ResolvedCoalesce};
+pub use coalesce_strategy::{DeferredLimits, RepartitionCoalesceConfig};
 
 use range::RangeRouter;
 use std::hash::{Hash, Hasher};
@@ -150,6 +154,12 @@ enum RepartitionBatch {
     /// This variant contains no data itself - it's just a signal to the reader
     /// to fetch the next batch from the spill stream.
     Spilled,
+    /// Batches sent together in [`CoalesceMode::Deferred`] mode, which the receiver
+    /// coalesces. `size` is what the sender reserved for them.
+    Bundle {
+        batches: Vec<RecordBatch>,
+        size: usize,
+    },
 }
 
 type MaybeBatch = Option<Result<RepartitionBatch>>;
@@ -167,6 +177,37 @@ struct OutputChannel {
     reservation: SharedMemoryReservation,
     spill_writer: SpillPoolSink,
     shared_coalescer: Option<SharedCoalescer>,
+    /// The batches this input task holds for this output in [`CoalesceMode::Deferred`] mode.
+    bundle: Bundle,
+}
+
+/// Batches held by one input task for one output partition, see [`CoalesceMode::Deferred`].
+#[derive(Default)]
+struct Bundle {
+    batches: Vec<RecordBatch>,
+    rows: usize,
+    /// Sum of `get_array_memory_size`, counting shared buffers once per batch.
+    bytes: usize,
+    /// The part of `bytes` reserved in the input task's [`DeferredState::reservation`].
+    reserved: usize,
+}
+
+/// Per input task state of [`CoalesceMode::Deferred`] mode.
+struct DeferredState {
+    limits: DeferredLimits,
+    /// Rows per bundle, `limits.max_rows` or the batch size.
+    max_rows: usize,
+    /// Accounts the batches held in this task's bundles. A failed reservation sends the
+    /// bundle at once.
+    reservation: MemoryReservation,
+}
+
+impl DeferredState {
+    fn is_full(&self, bundle: &Bundle) -> bool {
+        bundle.rows >= self.max_rows
+            || bundle.batches.len() >= self.limits.max_batches
+            || bundle.bytes >= self.limits.max_bytes
+    }
 }
 
 /// The set of spill-pool writers for a single output partition, before they are handed to the
@@ -238,7 +279,75 @@ impl OutputChannel {
         result
     }
 
-    async fn finalize(mut self) -> Result<()> {
+    /// Add `batch` to this output's bundle and send the bundle once it is full. The inner
+    /// `Err` means the receiver has hung up.
+    async fn push_deferred(
+        &mut self,
+        batch: RecordBatch,
+        deferred: &mut DeferredState,
+    ) -> Result<std::result::Result<(), SendError<MaybeBatch>>> {
+        let size = batch.get_array_memory_size();
+        let reserved = deferred.reservation.try_grow(size).is_ok();
+        self.bundle.rows += batch.num_rows();
+        self.bundle.bytes += size;
+        if reserved {
+            self.bundle.reserved += size;
+        }
+        self.bundle.batches.push(batch);
+        if !reserved || deferred.is_full(&self.bundle) {
+            return self.flush_bundle(deferred).await;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Send this output's bundle, if it holds any batches, as one message. The bundle's
+    /// reservation moves from the input task to the output channel, or the bundle spills as
+    /// one batch.
+    async fn flush_bundle(
+        &mut self,
+        deferred: &mut DeferredState,
+    ) -> Result<std::result::Result<(), SendError<MaybeBatch>>> {
+        let Bundle {
+            batches,
+            bytes,
+            reserved,
+            ..
+        } = std::mem::take(&mut self.bundle);
+        deferred.reservation.shrink(reserved);
+        if batches.is_empty() {
+            return Ok(Ok(()));
+        }
+
+        let (payload, is_memory) = match self.reservation.try_grow(bytes) {
+            Ok(_) => (
+                Ok(RepartitionBatch::Bundle {
+                    batches,
+                    size: bytes,
+                }),
+                true,
+            ),
+            Err(_) => {
+                let batch =
+                    arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+                match self.spill_writer.push_batch(&batch) {
+                    Ok(()) => (Ok(RepartitionBatch::Spilled), false),
+                    Err(err) => (Err(err), false),
+                }
+            }
+        };
+        let result = self.sender.send(Some(payload)).await;
+        if result.is_err() && is_memory {
+            self.reservation.shrink(bytes);
+        }
+        Ok(result)
+    }
+
+    async fn finalize(mut self, deferred: Option<&mut DeferredState>) -> Result<()> {
+        if let Some(deferred) = deferred {
+            // Each input task sends its own bundle once, before `wait_for_task` sends its
+            // end of stream on the same channel. An error means the receiver has hung up.
+            let _ = self.flush_bundle(deferred).await?;
+        }
         let Some(shared) = self.shared_coalescer.take() else {
             return Ok(());
         };
@@ -440,6 +549,7 @@ impl RepartitionExecState {
         context: &Arc<TaskContext>,
         spill_manager: SpillManager,
         coalescer_batch_size: usize,
+        coalesce: ResolvedCoalesce,
     ) -> Result<&mut ConsumingInputStreamsState> {
         let streams_and_metrics = match self {
             RepartitionExecState::NotInitialized => {
@@ -536,13 +646,16 @@ impl RepartitionExecState {
             // Skip in preserve-order mode, where `StreamingMergeBuilder`
             // handles batching, and for unbounded inputs, where a residual
             // batch could otherwise be withheld indefinitely.
-            let shared_coalescer = coalesce_batches.then(|| {
-                SharedCoalescer::new(
-                    input.schema(),
-                    coalescer_batch_size,
-                    num_input_partitions,
-                )
-            });
+            //
+            // `consumer` and `deferred` coalesce in `PerPartitionStream` instead.
+            let shared_coalescer =
+                (coalesce_batches && !coalesce.on_consumer()).then(|| {
+                    SharedCoalescer::new(
+                        input.schema(),
+                        coalescer_batch_size,
+                        num_input_partitions,
+                    )
+                });
 
             channels.insert(
                 partition,
@@ -593,6 +706,7 @@ impl RepartitionExecState {
                             reservation: Arc::clone(&channels.reservation),
                             spill_writer: channels.spill_writers.take_for_input(i)?,
                             shared_coalescer: channels.shared_coalescer.clone(),
+                            bundle: Bundle::default(),
                         },
                     ))
                 })
@@ -604,6 +718,20 @@ impl RepartitionExecState {
                 .map(|(partition, channel)| (*partition, channel.sender.clone()))
                 .collect();
 
+            let deferred = match coalesce.mode {
+                CoalesceMode::Deferred(limits) => Some(DeferredState {
+                    limits,
+                    max_rows: if limits.max_rows == 0 {
+                        coalescer_batch_size
+                    } else {
+                        limits.max_rows
+                    },
+                    reservation: MemoryConsumer::new(format!("{name}[bundles {i}]"))
+                        .register(context.memory_pool()),
+                }),
+                _ => None,
+            };
+
             let input_task = SpawnedTask::spawn(RepartitionExec::pull_from_input(
                 stream,
                 txs,
@@ -613,6 +741,7 @@ impl RepartitionExecState {
                 // preserve_order depends on partition index to start from 0
                 if preserve_order { 0 } else { i },
                 num_input_partitions,
+                deferred,
             ));
 
             // In a separate task, wait for each input to be done
@@ -1540,6 +1669,9 @@ pub struct RepartitionExec {
     /// Optional override for the batch size used by the output coalescer.
     /// When `None`, falls back to `SessionConfig::batch_size`.
     batch_size: Option<usize>,
+    /// Where to coalesce, see [`Self::with_coalesce_config`]. When `None`, read from the
+    /// session at execution.
+    coalesce_config: Option<RepartitionCoalesceConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -1636,6 +1768,10 @@ impl DisplayAs for RepartitionExec {
                 if let Some(sort_exprs) = self.sort_exprs() {
                     write!(f, ", sort_exprs={}", sort_exprs.clone())?;
                 }
+
+                if let Some(coalesce) = self.displayed_coalesce() {
+                    write!(f, ", coalesce={coalesce}")?;
+                }
             }
             DisplayFormatType::TreeRender => {
                 writeln!(f, "partitioning_scheme={}", self.partitioning())?;
@@ -1649,6 +1785,10 @@ impl DisplayAs for RepartitionExec {
 
                 if self.preserve_order {
                     writeln!(f, "preserve_order={}", self.preserve_order)?;
+                }
+
+                if let Some(coalesce) = self.displayed_coalesce() {
+                    writeln!(f, "coalesce={coalesce}")?;
                 }
             }
         }
@@ -1705,6 +1845,7 @@ impl ExecutionPlan for RepartitionExec {
                 if self.preserve_order {
                     repartition = repartition.with_preserve_order();
                 }
+                repartition.coalesce_config = self.coalesce_config;
                 Ok(Arc::new(repartition))
             }
         }
@@ -1761,6 +1902,9 @@ impl ExecutionPlan for RepartitionExec {
         let coalescer_batch_size = self
             .batch_size
             .unwrap_or_else(|| context.session_config().batch_size());
+        let coalesce = self.resolve_coalesce(self.coalesce_config.or_else(|| {
+            RepartitionCoalesceConfig::from_config(context.session_config().options())
+        }));
 
         let spill_manager = SpillManager::new(
             Arc::clone(&context.runtime_env()),
@@ -1798,6 +1942,7 @@ impl ExecutionPlan for RepartitionExec {
                     &context,
                     spill_manager.clone(),
                     coalescer_batch_size,
+                    coalesce,
                 )?;
 
                 // now return stream for the specified *output* partition which will
@@ -1846,6 +1991,7 @@ impl ExecutionPlan for RepartitionExec {
                             spill_stream,
                             1, // Each receiver handles one input partition
                             None,
+                            None,
                         )) as SendableRecordBatchStream
                     })
                     .collect::<Vec<_>>();
@@ -1884,6 +2030,7 @@ impl ExecutionPlan for RepartitionExec {
                     spill_stream,
                     num_input_partitions,
                     Some(BaselineMetrics::new(&metrics, partition)),
+                    coalesce.on_consumer().then_some(coalescer_batch_size),
                 )) as SendableRecordBatchStream)
             }
         })
@@ -2006,10 +2153,9 @@ impl ExecutionPlan for RepartitionExec {
             others => others.clone(),
         };
 
-        Ok(Some(Arc::new(RepartitionExec::try_new(
-            new_projection,
-            new_partitioning,
-        )?)))
+        let mut repartition = RepartitionExec::try_new(new_projection, new_partitioning)?;
+        repartition.coalesce_config = self.coalesce_config;
+        Ok(Some(Arc::new(repartition)))
     }
 
     fn gather_filters_for_pushdown(
@@ -2047,6 +2193,7 @@ impl ExecutionPlan for RepartitionExec {
             if self.preserve_order {
                 new_repartition = new_repartition.with_preserve_order();
             }
+            new_repartition.coalesce_config = self.coalesce_config;
             Ok(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
         })
     }
@@ -2072,6 +2219,7 @@ impl ExecutionPlan for RepartitionExec {
                     repartition = repartition.with_preserve_order();
                 }
                 repartition.batch_size = self.batch_size;
+                repartition.coalesce_config = self.coalesce_config;
                 return Ok(Some(Arc::new(repartition)));
             }
             UnknownPartitioning(_) => UnknownPartitioning(target_partitions),
@@ -2083,6 +2231,7 @@ impl ExecutionPlan for RepartitionExec {
             preserve_order: self.preserve_order,
             cache: new_properties.into(),
             batch_size: self.batch_size,
+            coalesce_config: self.coalesce_config,
         })))
     }
 
@@ -2104,6 +2253,8 @@ impl ExecutionPlan for RepartitionExec {
             cache,
             // User-configurable output batch size, recomputed on decode from session config.
             batch_size: _,
+            // Not serialized: the decoding side reads `repartition_coalesce` from its session.
+            coalesce_config: _,
         } = self;
 
         let input = ctx.encode_child(input)?;
@@ -2186,6 +2337,7 @@ impl RepartitionExec {
             preserve_order,
             cache: Arc::new(cache),
             batch_size: None,
+            coalesce_config: None,
         })
     }
 
@@ -2266,6 +2418,39 @@ impl RepartitionExec {
         Ok(self)
     }
 
+    /// Set where this exchange coalesces, overriding the session's
+    /// `datafusion.execution.repartition_coalesce` settings. Only bounded, unordered hash
+    /// exchanges use it; the others keep the existing behaviour.
+    pub fn with_coalesce_config(mut self, config: RepartitionCoalesceConfig) -> Self {
+        self.coalesce_config = Some(config);
+        self.state = Default::default();
+        self
+    }
+
+    /// The settings given to [`Self::with_coalesce_config`].
+    pub fn coalesce_config(&self) -> Option<&RepartitionCoalesceConfig> {
+        self.coalesce_config.as_ref()
+    }
+
+    fn resolve_coalesce(
+        &self,
+        config: Option<RepartitionCoalesceConfig>,
+    ) -> ResolvedCoalesce {
+        ResolvedCoalesce::resolve(
+            config.as_ref(),
+            self.partitioning(),
+            self.preserve_order,
+            self.input.boundedness().is_unbounded(),
+            self.input.output_partitioning().partition_count(),
+        )
+    }
+
+    /// The strategy `EXPLAIN` shows: only when [`Self::with_coalesce_config`] set one.
+    fn displayed_coalesce(&self) -> Option<ResolvedCoalesce> {
+        self.coalesce_config
+            .map(|config| self.resolve_coalesce(Some(config)))
+    }
+
     /// Return the sort expressions that are used to merge
     fn sort_exprs(&self) -> Option<&LexOrdering> {
         if self.preserve_order {
@@ -2279,6 +2464,7 @@ impl RepartitionExec {
     /// output partitions based on the desired partitioning
     ///
     /// `output_channels` holds the output sending channels for each output partition
+    #[expect(clippy::too_many_arguments)]
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
         mut output_channels: HashMap<usize, OutputChannel>,
@@ -2287,6 +2473,7 @@ impl RepartitionExec {
         metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
+        mut deferred: Option<DeferredState>,
     ) -> Result<()> {
         let mut partitioner = match (partitioning, range_router) {
             (Partitioning::Range(range_partitioning), Some(router)) => {
@@ -2333,13 +2520,24 @@ impl RepartitionExec {
                 let timer = metrics.send_time[partition].timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
-                    output_channel.coalesce(batch, &mut coalesced)?;
-                    for batch in coalesced.drain(..) {
-                        if output_channel.send(batch).await.is_err() {
-                            // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
-                            // so ignore this channel from now on.
+                    if let Some(deferred) = deferred.as_mut() {
+                        if output_channel
+                            .push_deferred(batch, deferred)
+                            .await?
+                            .is_err()
+                        {
+                            // The receiver has hung up, see below.
                             output_channels.remove(&partition);
-                            break;
+                        }
+                    } else {
+                        output_channel.coalesce(batch, &mut coalesced)?;
+                        for batch in coalesced.drain(..) {
+                            if output_channel.send(batch).await.is_err() {
+                                // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
+                                // so ignore this channel from now on.
+                                output_channels.remove(&partition);
+                                break;
+                            }
                         }
                     }
                 }
@@ -2375,7 +2573,7 @@ impl RepartitionExec {
         // sees the count drop to zero is the last input task and must
         // finalize the shared coalescer and ship its residual.
         for (_, output_channel) in output_channels.drain() {
-            output_channel.finalize().await?;
+            output_channel.finalize(deferred.as_mut()).await?;
         }
 
         // Spill writers will auto-finalize when dropped
@@ -2509,9 +2707,21 @@ struct PerPartitionStream {
 
     /// Execution metrics (None in preserve-order mode where StreamingMerge owns the metrics)
     baseline_metrics: Option<BaselineMetrics>,
+
+    /// Batches received in a [`RepartitionBatch::Bundle`] and not yet returned.
+    bundled: std::collections::VecDeque<RecordBatch>,
+
+    /// Consumer-side coalescer for `consumer` and `deferred` modes, see
+    /// [`CoalesceMode`]. None when the producers coalesce, in preserve-order mode
+    /// and for unbounded inputs.
+    batch_coalescer: Option<LimitedBatchCoalescer>,
+
+    /// The input is exhausted and the coalescer has been finished.
+    coalescer_finished: bool,
 }
 
 impl PerPartitionStream {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
@@ -2520,7 +2730,10 @@ impl PerPartitionStream {
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
         baseline_metrics: Option<BaselineMetrics>,
+        coalescer_batch_size: Option<usize>,
     ) -> Self {
+        let batch_coalescer = coalescer_batch_size
+            .map(|s| LimitedBatchCoalescer::new(Arc::clone(&schema), s, None));
         Self {
             schema,
             receiver,
@@ -2530,6 +2743,51 @@ impl PerPartitionStream {
             state: StreamState::ReadingMemory,
             remaining_partitions: num_input_partitions,
             baseline_metrics,
+            bundled: Default::default(),
+            batch_coalescer,
+            coalescer_finished: false,
+        }
+    }
+
+    fn poll_next_and_coalesce(
+        self: &mut Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        coalescer: &mut LimitedBatchCoalescer,
+    ) -> Poll<Option<Result<RecordBatch>>> {
+        let elapsed = self
+            .baseline_metrics
+            .as_ref()
+            .map(|m| m.elapsed_compute().clone());
+
+        loop {
+            if let Some(batch) = coalescer.next_completed_batch() {
+                return Poll::Ready(Some(Ok(batch)));
+            }
+            if self.coalescer_finished {
+                return Poll::Ready(None);
+            }
+
+            let next = match self.poll_next_inner(cx) {
+                Poll::Ready(next) => next,
+                Poll::Pending => return Poll::Pending,
+            };
+            let _timer = elapsed.as_ref().map(|t| t.timer());
+            match next {
+                Some(Ok(batch)) => {
+                    if let Err(err) = coalescer.push_batch(batch) {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+                Some(Err(err)) => {
+                    return Poll::Ready(Some(Err(err)));
+                }
+                None => {
+                    self.coalescer_finished = true;
+                    if let Err(err) = coalescer.finish() {
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            }
         }
     }
 
@@ -2547,6 +2805,10 @@ impl PerPartitionStream {
         loop {
             match self.state {
                 StreamState::ReadingMemory => {
+                    if let Some(batch) = self.bundled.pop_front() {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+
                     // Poll the memory channel for next message
                     let value = match self.receiver.recv().poll_unpin(cx) {
                         Poll::Ready(v) => v,
@@ -2562,6 +2824,10 @@ impl PerPartitionStream {
                                 // Release memory and return batch
                                 self.reservation.shrink(batch.get_array_memory_size());
                                 return Poll::Ready(Some(Ok(batch)));
+                            }
+                            Ok(RepartitionBatch::Bundle { batches, size }) => {
+                                self.reservation.shrink(size);
+                                self.bundled.extend(batches);
                             }
                             Ok(RepartitionBatch::Spilled) => {
                                 // Batch was spilled, transition to reading from spill stream
@@ -2625,7 +2891,13 @@ impl Stream for PerPartitionStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        let poll = self.poll_next_inner(cx);
+        let poll = if let Some(mut coalescer) = self.batch_coalescer.take() {
+            let poll = self.poll_next_and_coalesce(cx, &mut coalescer);
+            self.batch_coalescer = Some(coalescer);
+            poll
+        } else {
+            self.poll_next_inner(cx)
+        };
         if let Some(metrics) = &self.baseline_metrics {
             metrics.record_poll(poll)
         } else {
@@ -5468,6 +5740,322 @@ mod range_expr_proto_tests {
 
         assert_eq!(decoded.sort_options(), sort_opts);
         assert_eq!(decoded.split_points(), split_pts);
+        Ok(())
+    }
+}
+
+/// The coalescing strategies of `datafusion.execution.repartition_coalesce` return the
+/// same rows to the same output partitions.
+#[cfg(test)]
+mod coalesce_strategy_tests {
+    use super::*;
+    use crate::test::TestMemoryExec;
+    use crate::test::exec::MockExec;
+    use arrow::array::{ArrayRef, DictionaryArray, Int32Array, StringArray};
+    use arrow::datatypes::{Field, Int32Type};
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+    use datafusion_common::config::RepartitionCoalesce;
+    use datafusion_common::exec_err;
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_physical_expr::expressions::col;
+
+    const OUTPUTS: usize = 7;
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]))
+    }
+
+    /// `inputs` partitions of `batches` batches each. Every batch is a slice of a larger one,
+    /// and its dictionary holds a distinct value for nearly every row of the larger batch.
+    fn input(inputs: usize, batches: usize) -> Vec<Vec<RecordBatch>> {
+        (0..inputs)
+            .map(|p| {
+                (0..batches)
+                    .map(|b| {
+                        let n: usize = 300;
+                        let base = (p * 10_000 + b * 1_000) as i32;
+                        let k: Int32Array = (0..n)
+                            .map(|i| (i % 11 != 0).then_some(base + i as i32))
+                            .collect();
+                        let s: StringArray = (0..n)
+                            .map(|i| {
+                                (i % 7 != 0).then(|| format!("s{}", base + i as i32))
+                            })
+                            .collect();
+                        let d_values = (0..n)
+                            .map(|i| {
+                                (i % 5 != 0)
+                                    .then(|| format!("d{}", base + (i / 2) as i32))
+                            })
+                            .collect::<Vec<_>>();
+                        let d: DictionaryArray<Int32Type> =
+                            d_values.iter().map(|v| v.as_deref()).collect();
+                        let batch = RecordBatch::try_new(
+                            schema(),
+                            vec![
+                                Arc::new(k) as ArrayRef,
+                                Arc::new(s) as ArrayRef,
+                                Arc::new(d) as ArrayRef,
+                            ],
+                        )
+                        .unwrap();
+                        batch.slice(40, 200)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn hash_exec(
+        input: Arc<dyn ExecutionPlan>,
+        config: Option<RepartitionCoalesceConfig>,
+    ) -> RepartitionExec {
+        let schema = input.schema();
+        let partitioning = Partitioning::Hash(vec![col("k", &schema).unwrap()], OUTPUTS);
+        let exec = RepartitionExec::try_new(input, partitioning).unwrap();
+        match config {
+            Some(config) => exec.with_coalesce_config(config),
+            None => exec,
+        }
+    }
+
+    fn configs() -> Vec<(&'static str, Option<RepartitionCoalesceConfig>)> {
+        let mut small = RepartitionCoalesceConfig::forced(RepartitionCoalesce::Deferred);
+        small.deferred = DeferredLimits {
+            max_rows: 64,
+            max_batches: 3,
+            max_bytes: 1024 * 1024,
+        };
+        let mut few_bytes = small;
+        few_bytes.deferred.max_bytes = 1;
+        vec![
+            ("unset", None),
+            (
+                "producer",
+                Some(RepartitionCoalesceConfig::forced(
+                    RepartitionCoalesce::Producer,
+                )),
+            ),
+            (
+                "consumer",
+                Some(RepartitionCoalesceConfig::forced(
+                    RepartitionCoalesce::Consumer,
+                )),
+            ),
+            (
+                "auto",
+                Some(RepartitionCoalesceConfig::forced(RepartitionCoalesce::Auto)),
+            ),
+            (
+                "deferred",
+                Some(RepartitionCoalesceConfig::forced(
+                    RepartitionCoalesce::Deferred,
+                )),
+            ),
+            ("deferred_small", Some(small)),
+            ("deferred_one_batch", Some(few_bytes)),
+        ]
+    }
+
+    /// The rows of `batches`, one string per row, sorted.
+    fn rows(batches: &[RecordBatch]) -> Vec<String> {
+        let options = FormatOptions::default().with_null("NULL");
+        let mut rows = vec![];
+        for batch in batches {
+            let formatters = batch
+                .columns()
+                .iter()
+                .map(|c| ArrayFormatter::try_new(c.as_ref(), &options).unwrap())
+                .collect::<Vec<_>>();
+            for i in 0..batch.num_rows() {
+                let row = formatters
+                    .iter()
+                    .map(|f| f.value(i).to_string())
+                    .collect::<Vec<_>>();
+                rows.push(row.join("|"));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// Collect every output partition concurrently, skipping those in `drop`, which are
+    /// dropped before they are polled.
+    async fn run(
+        exec: &RepartitionExec,
+        ctx: &Arc<TaskContext>,
+        drop: &[usize],
+    ) -> Result<Vec<Vec<RecordBatch>>> {
+        let streams = (0..OUTPUTS)
+            .map(|p| exec.execute(p, Arc::clone(ctx)))
+            .collect::<Result<Vec<_>>>()?;
+        let futures = streams
+            .into_iter()
+            .enumerate()
+            .map(|(p, stream)| async move {
+                if drop.contains(&p) {
+                    return Ok(vec![]);
+                }
+                crate::common::collect(stream).await
+            });
+        futures::future::try_join_all(futures).await
+    }
+
+    #[tokio::test]
+    async fn all_strategies_return_the_same_rows_per_partition() -> Result<()> {
+        let input = input(3, 6);
+        let ctx = Arc::new(TaskContext::default());
+        let mut expected = None;
+        for (name, config) in configs() {
+            let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+            let exec = hash_exec(source, config);
+            let output = run(&exec, &ctx, &[]).await?;
+            for batches in &output {
+                // The session batch size is larger than the input, so every strategy
+                // coalesces each partition into one batch.
+                assert!(batches.len() <= 1, "{name}: {} batches", batches.len());
+                for batch in batches {
+                    assert_eq!(batch.schema(), schema(), "{name}");
+                }
+            }
+            let output = output.iter().map(|b| rows(b)).collect::<Vec<_>>();
+            assert_eq!(output.iter().map(Vec::len).sum::<usize>(), 3 * 6 * 200);
+            assert!(output.iter().flatten().any(|r| r.contains("NULL")));
+            match &expected {
+                None => expected = Some(output),
+                Some(expected) => assert_eq!(expected, &output, "{name}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_batch_size_splits_output_the_same_way() -> Result<()> {
+        let input = input(2, 4);
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(16)),
+        );
+        let mut expected = None;
+        for (name, config) in configs() {
+            let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+            let exec = hash_exec(source, config);
+            let output = run(&exec, &ctx, &[]).await?;
+            for batches in &output {
+                // At most the last batch of a partition is below the batch size.
+                let short = batches.iter().filter(|b| b.num_rows() < 16).count();
+                assert!(short <= 1, "{name}: {short} short batches");
+            }
+            let output = output.iter().map(|b| rows(b)).collect::<Vec<_>>();
+            match &expected {
+                None => expected = Some(output),
+                Some(expected) => assert_eq!(expected, &output, "{name}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_receiver_drop() -> Result<()> {
+        let input = input(3, 6);
+        let ctx = Arc::new(TaskContext::default());
+        let mut expected = None;
+        for (name, config) in configs() {
+            let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+            let exec = hash_exec(source, config);
+            let output = run(&exec, &ctx, &[0, 3]).await?;
+            let output = output.iter().map(|b| rows(b)).collect::<Vec<_>>();
+            assert!(output[0].is_empty() && output[3].is_empty());
+            match &expected {
+                None => expected = Some(output),
+                Some(expected) => assert_eq!(expected, &output, "{name}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_spills_the_same_rows() -> Result<()> {
+        let input = input(2, 6);
+        let baseline = {
+            let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+            let exec = hash_exec(source, None);
+            let ctx = Arc::new(TaskContext::default());
+            run(&exec, &ctx, &[])
+                .await?
+                .iter()
+                .map(|b| rows(b))
+                .collect::<Vec<_>>()
+        };
+        for (name, config) in configs() {
+            let runtime = RuntimeEnvBuilder::default()
+                .with_memory_limit(16 * 1024, 1.0)
+                .build_arc()?;
+            let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+            let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+            let exec = hash_exec(source, config);
+            let output = run(&exec, &ctx, &[]).await?;
+            let output = output.iter().map(|b| rows(b)).collect::<Vec<_>>();
+            assert_eq!(baseline, output, "{name}");
+            if config.is_some_and(|c| c.strategy == RepartitionCoalesce::Deferred) {
+                let spilled = exec.metrics().unwrap().spill_count().unwrap_or(0);
+                assert!(spilled > 0, "{name}: expected spilling");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn input_error_reaches_every_output() -> Result<()> {
+        for (name, config) in configs() {
+            let batch = input(1, 1).remove(0).remove(0);
+            let source = MockExec::new(
+                vec![Ok(batch.clone()), Ok(batch), exec_err!("bad data error")],
+                schema(),
+            );
+            let exec = hash_exec(Arc::new(source), config);
+            let ctx = Arc::new(TaskContext::default());
+            for p in 0..OUTPUTS {
+                let stream = exec.execute(p, Arc::clone(&ctx))?;
+                let err = crate::common::collect(stream).await.unwrap_err();
+                assert!(err.to_string().contains("bad data error"), "{name}: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explain_shows_the_strategy() -> Result<()> {
+        let input = input(2, 1);
+        let display = |config| {
+            let source = TestMemoryExec::try_new_exec(&input, schema(), None).unwrap();
+            let exec = hash_exec(source, config);
+            crate::displayable(&exec).one_line().to_string()
+        };
+        assert!(!display(None).contains("coalesce="));
+        let consumer = RepartitionCoalesceConfig::forced(RepartitionCoalesce::Consumer);
+        assert!(display(Some(consumer)).contains(", coalesce=consumer"));
+        let mut auto = RepartitionCoalesceConfig::forced(RepartitionCoalesce::Auto);
+        auto.capacity = 96;
+        assert!(display(Some(auto)).contains(", coalesce=auto(consumer)"));
+        auto.capacity = 2;
+        assert!(display(Some(auto)).contains(", coalesce=auto(producer)"));
+
+        let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+        let round_robin =
+            RepartitionExec::try_new(source, Partitioning::RoundRobinBatch(4))?
+                .with_coalesce_config(consumer);
+        let line = crate::displayable(&round_robin).one_line().to_string();
+        assert!(line.contains(", coalesce=n/a"), "{line}");
         Ok(())
     }
 }

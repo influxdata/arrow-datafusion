@@ -579,6 +579,60 @@ impl Display for SpillCompression {
     }
 }
 
+/// Where an unordered hash `RepartitionExec` coalesces the batches it splits
+/// for each output partition, see `datafusion.execution.repartition_coalesce`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepartitionCoalesce {
+    /// The input tasks coalesce before sending.
+    #[default]
+    Producer,
+    /// Each output stream coalesces what it receives.
+    Consumer,
+    /// Choose `Producer` or `Consumer` once per exchange.
+    Auto,
+    /// The input tasks send bounded bundles of batches, the outputs coalesce.
+    Deferred,
+}
+
+impl FromStr for RepartitionCoalesce {
+    type Err = DataFusionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "producer" => Ok(Self::Producer),
+            "consumer" => Ok(Self::Consumer),
+            "auto" => Ok(Self::Auto),
+            "deferred" => Ok(Self::Deferred),
+            other => Err(DataFusionError::Configuration(format!(
+                "Invalid repartition coalesce strategy: {other}. Expected one of: producer, consumer, auto, deferred"
+            ))),
+        }
+    }
+}
+
+impl ConfigField for RepartitionCoalesce {
+    fn visit<V: Visit>(&self, v: &mut V, key: &str, description: &'static str) {
+        v.some(key, self, description)
+    }
+
+    fn set(&mut self, _: &str, value: &str) -> Result<()> {
+        *self = RepartitionCoalesce::from_str(value)?;
+        Ok(())
+    }
+}
+
+impl Display for RepartitionCoalesce {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let str = match self {
+            Self::Producer => "producer",
+            Self::Consumer => "consumer",
+            Self::Auto => "auto",
+            Self::Deferred => "deferred",
+        };
+        write!(f, "{str}")
+    }
+}
+
 /// A `usize` configuration value that rejects zero when set from strings.
 ///
 /// Use this for options where zero is never a meaningful runtime value.
@@ -1032,6 +1086,38 @@ config_namespace! {
         ///
         /// Default: 128 MB
         pub max_spill_file_size_bytes: ConfigNonZeroUsize, default = non_zero_usize_default(128 * 1024 * 1024)
+
+        /// Where an unordered hash `RepartitionExec` over a bounded input combines
+        /// the small per-output batches made by splitting each input batch.
+        /// Experimental. Unset means `producer`, and `EXPLAIN` then shows nothing.
+        ///
+        /// - `producer`: the input tasks coalesce before the channel (the default).
+        /// - `consumer`: each output stream coalesces what it receives.
+        /// - `auto`: choose `producer` or `consumer` once per exchange, see
+        ///   `repartition_coalesce_auto_min_gain` and `repartition_coalesce_auto_max_fanout`.
+        /// - `deferred`: the input tasks send bounded bundles of small batches,
+        ///   which each output stream coalesces, see `repartition_coalesce_deferred_*`.
+        ///
+        /// Order-preserving, unbounded and non-hash exchanges keep the default
+        /// behaviour and show `coalesce=n/a` in `EXPLAIN` when this is set.
+        pub repartition_coalesce: Option<RepartitionCoalesce>, default = None
+
+        /// `auto` chooses `consumer` only when `min(outputs, target_partitions)` is
+        /// at least this many times `min(inputs, target_partitions)`.
+        pub repartition_coalesce_auto_min_gain: ConfigNonZeroUsize, default = non_zero_usize_default(2)
+
+        /// `auto` keeps `producer` when the exchange has more output partitions than this.
+        pub repartition_coalesce_auto_max_fanout: ConfigNonZeroUsize, default = non_zero_usize_default(512)
+
+        /// `deferred` sends an output's bundle once it holds this many rows.
+        /// 0 means `batch_size`.
+        pub repartition_coalesce_deferred_max_rows: usize, default = 0
+
+        /// `deferred` sends an output's bundle once it holds this many batches.
+        pub repartition_coalesce_deferred_max_batches: ConfigNonZeroUsize, default = non_zero_usize_default(32)
+
+        /// `deferred` sends an output's bundle once its batches report this many bytes.
+        pub repartition_coalesce_deferred_max_bytes: ConfigNonZeroUsize, default = non_zero_usize_default(4 * 1024 * 1024)
 
         /// Enables the memory-limited fallback for `NestedLoopJoinExec` join
         /// types that emit unmatched left rows in the final output (LEFT, LEFT

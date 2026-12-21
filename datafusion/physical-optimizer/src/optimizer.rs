@@ -27,6 +27,7 @@ use crate::update_aggr_exprs::OptimizeAggregateOrder;
 use crate::hash_join_buffering::HashJoinBuffering;
 use crate::limit_pushdown_past_window::LimitPushPastWindows;
 use crate::pushdown_sort::PushdownSort;
+use crate::repartition_coalesce::RepartitionCoalesceStrategy;
 use crate::window_topn::WindowTopN;
 use datafusion_common::config::ConfigOptions;
 use datafusion_physical_plan::statistics::StatisticsContext;
@@ -277,6 +278,10 @@ impl PhysicalOptimizer {
             // PushdownSort: Detect sorts that can be pushed down to data sources.
             Arc::new(PushdownSort::new()),
             Arc::new(EnsureCooperative::new()),
+            // Records `datafusion.execution.repartition_coalesce` on each RepartitionExec,
+            // when set, so that EXPLAIN shows it. Before the post-optimization
+            // FilterPushdown, which must see the final plan.
+            Arc::new(RepartitionCoalesceStrategy::new()),
             // This FilterPushdown handles dynamic filters that may have references to the source ExecutionPlan.
             // Therefore, it should be run at the end of the optimization process since any changes to the plan may break the dynamic filter's references.
             // See `FilterPushdownPhase` for more details.

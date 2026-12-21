@@ -1,0 +1,177 @@
+# Tests for datafusion.execution.repartition_coalesce (the harness runs with target_partitions = 4)
+
+statement ok
+CREATE TABLE t AS SELECT value % 13 AS k, value AS v, arrow_cast(CAST(value % 37 AS VARCHAR), 'Dictionary(Int32, Utf8)') AS d FROM generate_series(1, 2000);
+
+# Unset: nothing shown
+query TT
+EXPLAIN SELECT k, count(*), count(DISTINCT d) FROM t GROUP BY k;
+----
+logical_plan
+01)Projection: t.k, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(*), count(alias1) AS count(DISTINCT t.d)
+02)--Aggregate: groupBy=[[t.k]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[t.k, t.d AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: t projection=[k, d]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, CASE WHEN sum(alias2)@1 IS NOT NULL THEN sum(alias2)@1 ELSE 0 END as count(*), count(alias1)@2 as count(DISTINCT t.d)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k, alias1@1 as alias1], aggr=[count(1) as alias2]
+06)----------RepartitionExec: partitioning=Hash([k@0, alias1@1], 4), input_partitions=4
+07)------------AggregateExec: mode=Partial, gby=[k@0 as k, d@1 as alias1], aggr=[count(1) as alias2]
+08)--------------DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0]
+
+statement ok
+SET datafusion.execution.repartition_coalesce = 'consumer';
+
+query TT
+EXPLAIN SELECT k, count(*), count(DISTINCT d) FROM t GROUP BY k;
+----
+logical_plan
+01)Projection: t.k, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(*), count(alias1) AS count(DISTINCT t.d)
+02)--Aggregate: groupBy=[[t.k]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[t.k, t.d AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: t projection=[k, d]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, CASE WHEN sum(alias2)@1 IS NOT NULL THEN sum(alias2)@1 ELSE 0 END as count(*), count(alias1)@2 as count(DISTINCT t.d)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4, coalesce=consumer
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k, alias1@1 as alias1], aggr=[count(1) as alias2]
+06)----------RepartitionExec: partitioning=Hash([k@0, alias1@1], 4), input_partitions=4, coalesce=consumer
+07)------------AggregateExec: mode=Partial, gby=[k@0 as k, d@1 as alias1], aggr=[count(1) as alias2]
+08)--------------DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0]
+
+query IIII rowsort
+SELECT k, count(*), count(DISTINCT d), sum(v) FROM t GROUP BY k;
+----
+0 153 37 153153
+1 154 37 153307
+10 154 37 154693
+11 154 37 154847
+12 153 37 153000
+2 154 37 153461
+3 154 37 153615
+4 154 37 153769
+5 154 37 153923
+6 154 37 154077
+7 154 37 154231
+8 154 37 154385
+9 154 37 154539
+
+statement ok
+SET datafusion.execution.repartition_coalesce = 'auto';
+
+query TT
+EXPLAIN SELECT k, count(*), count(DISTINCT d) FROM t GROUP BY k;
+----
+logical_plan
+01)Projection: t.k, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(*), count(alias1) AS count(DISTINCT t.d)
+02)--Aggregate: groupBy=[[t.k]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[t.k, t.d AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: t projection=[k, d]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, CASE WHEN sum(alias2)@1 IS NOT NULL THEN sum(alias2)@1 ELSE 0 END as count(*), count(alias1)@2 as count(DISTINCT t.d)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4, coalesce=auto(producer)
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k, alias1@1 as alias1], aggr=[count(1) as alias2]
+06)----------RepartitionExec: partitioning=Hash([k@0, alias1@1], 4), input_partitions=4, coalesce=auto(producer)
+07)------------AggregateExec: mode=Partial, gby=[k@0 as k, d@1 as alias1], aggr=[count(1) as alias2]
+08)--------------DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0]
+
+statement ok
+SET datafusion.execution.repartition_coalesce = 'deferred';
+
+query TT
+EXPLAIN SELECT k, count(*), count(DISTINCT d) FROM t GROUP BY k;
+----
+logical_plan
+01)Projection: t.k, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS count(*), count(alias1) AS count(DISTINCT t.d)
+02)--Aggregate: groupBy=[[t.k]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[t.k, t.d AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: t projection=[k, d]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, CASE WHEN sum(alias2)@1 IS NOT NULL THEN sum(alias2)@1 ELSE 0 END as count(*), count(alias1)@2 as count(DISTINCT t.d)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4, coalesce=deferred
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[sum(alias2), count(alias1)]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[k@0 as k, alias1@1 as alias1], aggr=[count(1) as alias2]
+06)----------RepartitionExec: partitioning=Hash([k@0, alias1@1], 4), input_partitions=4, coalesce=deferred
+07)------------AggregateExec: mode=Partial, gby=[k@0 as k, d@1 as alias1], aggr=[count(1) as alias2]
+08)--------------DataSourceExec: partitions=4, partition_sizes=[1, 0, 0, 0]
+
+query IIII rowsort
+SELECT k, count(*), count(DISTINCT d), sum(v) FROM t GROUP BY k;
+----
+0 153 37 153153
+1 154 37 153307
+10 154 37 154693
+11 154 37 154847
+12 153 37 153000
+2 154 37 153461
+3 154 37 153615
+4 154 37 153769
+5 154 37 153923
+6 154 37 154077
+7 154 37 154231
+8 154 37 154385
+9 154 37 154539
+
+statement ok
+SET datafusion.execution.repartition_coalesce_deferred_max_batches = 1;
+
+query IIII rowsort
+SELECT k, count(*), count(DISTINCT d), sum(v) FROM t GROUP BY k;
+----
+0 153 37 153153
+1 154 37 153307
+10 154 37 154693
+11 154 37 154847
+12 153 37 153000
+2 154 37 153461
+3 154 37 153615
+4 154 37 153769
+5 154 37 153923
+6 154 37 154077
+7 154 37 154231
+8 154 37 154385
+9 154 37 154539
+
+statement ok
+SET datafusion.execution.repartition_coalesce = 'producer';
+
+query IIII rowsort
+SELECT k, count(*), count(DISTINCT d), sum(v) FROM t GROUP BY k;
+----
+0 153 37 153153
+1 154 37 153307
+10 154 37 154693
+11 154 37 154847
+12 153 37 153000
+2 154 37 153461
+3 154 37 153615
+4 154 37 153769
+5 154 37 153923
+6 154 37 154077
+7 154 37 154231
+8 154 37 154385
+9 154 37 154539
+
+statement error
+SET datafusion.execution.repartition_coalesce = 'sideways';
+----
+DataFusion error: Error setting config datafusion.execution.repartition_coalesce
+caused by
+Invalid or Unsupported Configuration: Invalid repartition coalesce strategy: sideways. Expected one of: producer, consumer, auto, deferred
+
+
+statement ok
+RESET datafusion.execution.repartition_coalesce;
+
+statement ok
+RESET datafusion.execution.repartition_coalesce_deferred_max_batches;
+
+statement ok
+DROP TABLE t;
