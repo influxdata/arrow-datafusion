@@ -269,9 +269,9 @@ datafusion.execution.parquet.writer_version 1.0
 datafusion.execution.perfect_hash_join_min_key_density 0.15
 datafusion.execution.perfect_hash_join_small_build_threshold 1024
 datafusion.execution.planning_concurrency 13
-datafusion.execution.repartition_coalesce NULL
+datafusion.execution.repartition_coalesce auto
 datafusion.execution.repartition_coalesce_auto_max_fanout 512
-datafusion.execution.repartition_coalesce_auto_min_gain 2
+datafusion.execution.repartition_coalesce_auto_min_gain 1
 datafusion.execution.repartition_coalesce_deferred_max_batches 32
 datafusion.execution.repartition_coalesce_deferred_max_bytes 4194304
 datafusion.execution.repartition_coalesce_deferred_max_rows 0
@@ -443,9 +443,9 @@ datafusion.execution.parquet.writer_version 1.0 (writing) Sets parquet writer ve
 datafusion.execution.perfect_hash_join_min_key_density 0.15 The minimum required density of join keys on the build side to consider a perfect hash join (see `HashJoinExec` for more details). Density is calculated as: `(number of rows) / (max_key - min_key + 1)`. A perfect hash join may be used if the actual key density > this value. Currently only supports cases where build_side.num_rows() < u32::MAX. Support for build_side.num_rows() >= u32::MAX will be added in the future.
 datafusion.execution.perfect_hash_join_small_build_threshold 1024 A perfect hash join (see `HashJoinExec` for more details) will be considered if the range of keys (max - min) on the build side is < this threshold. This provides a fast path for joins with very small key ranges, bypassing the density check. Currently only supports cases where build_side.num_rows() < u32::MAX. Support for build_side.num_rows() >= u32::MAX will be added in the future.
 datafusion.execution.planning_concurrency 13 Fan-out during initial physical planning. This is mostly use to plan `UNION` children in parallel. Defaults to the number of CPU cores on the system
-datafusion.execution.repartition_coalesce NULL Where an unordered hash `RepartitionExec` over a bounded input combines the small per-output batches made by splitting each input batch. Experimental. Unset means `producer`, and `EXPLAIN` then shows nothing. - `producer`: the input tasks coalesce before the channel (the default). - `consumer`: each output stream coalesces what it receives. - `auto`: choose `producer` or `consumer` once per exchange, see   `repartition_coalesce_auto_min_gain` and `repartition_coalesce_auto_max_fanout`. - `deferred`: the input tasks send bounded bundles of small batches,   which each output stream coalesces, see `repartition_coalesce_deferred_*`. Order-preserving, unbounded and non-hash exchanges keep the default behaviour and show `coalesce=n/a` in `EXPLAIN` when this is set.
+datafusion.execution.repartition_coalesce auto Where an unordered hash `RepartitionExec` over a bounded input combines the small per-output batches made by splitting each input batch. - `producer`: the input tasks coalesce before the channel. - `consumer`: each output stream coalesces what it receives. - `auto` (the default): choose `producer` or `consumer` once per exchange, see   `repartition_coalesce_auto_min_gain` and `repartition_coalesce_auto_max_fanout`. - `deferred`: the input tasks send bounded bundles of small batches,   which each output stream coalesces, see `repartition_coalesce_deferred_*`. Order-preserving, unbounded and non-hash exchanges always coalesce on the producer side. With the default settings `EXPLAIN` shows `coalesce=...` only on exchanges that do not resolve to `auto(consumer)`; once any of `repartition_coalesce`, `repartition_coalesce_auto_min_gain` or `repartition_coalesce_auto_max_fanout` is changed, it shows the strategy of every exchange (`coalesce=n/a` when ineligible).
 datafusion.execution.repartition_coalesce_auto_max_fanout 512 `auto` keeps `producer` when the exchange has more output partitions than this.
-datafusion.execution.repartition_coalesce_auto_min_gain 2 `auto` chooses `consumer` only when `min(outputs, target_partitions)` is at least this many times `min(inputs, target_partitions)`.
+datafusion.execution.repartition_coalesce_auto_min_gain 1 `auto` chooses `consumer` only when `min(outputs, target_partitions)` is at least this many times `min(inputs, target_partitions)`.
 datafusion.execution.repartition_coalesce_deferred_max_batches 32 `deferred` sends an output's bundle once it holds this many batches.
 datafusion.execution.repartition_coalesce_deferred_max_bytes 4194304 `deferred` sends an output's bundle once its batches report this many bytes.
 datafusion.execution.repartition_coalesce_deferred_max_rows 0 `deferred` sends an output's bundle once it holds this many rows. 0 means `batch_size`.

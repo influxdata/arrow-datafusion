@@ -3,7 +3,7 @@
 statement ok
 CREATE TABLE t AS SELECT value % 13 AS k, value AS v, arrow_cast(CAST(value % 37 AS VARCHAR), 'Dictionary(Int32, Utf8)') AS d FROM generate_series(1, 2000);
 
-# Unset: nothing shown
+# Default: auto with min gain 1 chooses consumer here; the default choice is not shown
 query TT
 EXPLAIN SELECT k, count(*), count(DISTINCT d) FROM t GROUP BY k;
 ----
@@ -59,6 +59,10 @@ SELECT k, count(*), count(DISTINCT d), sum(v) FROM t GROUP BY k;
 7 154 37 154231
 8 154 37 154385
 9 154 37 154539
+
+# auto with min gain 2 keeps producer when inputs and outputs are equal
+statement ok
+SET datafusion.execution.repartition_coalesce_auto_min_gain = 2;
 
 statement ok
 SET datafusion.execution.repartition_coalesce = 'auto';
@@ -172,6 +176,9 @@ RESET datafusion.execution.repartition_coalesce;
 
 statement ok
 RESET datafusion.execution.repartition_coalesce_deferred_max_batches;
+
+statement ok
+RESET datafusion.execution.repartition_coalesce_auto_min_gain;
 
 statement ok
 DROP TABLE t;

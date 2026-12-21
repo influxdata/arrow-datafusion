@@ -1089,22 +1089,24 @@ config_namespace! {
 
         /// Where an unordered hash `RepartitionExec` over a bounded input combines
         /// the small per-output batches made by splitting each input batch.
-        /// Experimental. Unset means `producer`, and `EXPLAIN` then shows nothing.
         ///
-        /// - `producer`: the input tasks coalesce before the channel (the default).
+        /// - `producer`: the input tasks coalesce before the channel.
         /// - `consumer`: each output stream coalesces what it receives.
-        /// - `auto`: choose `producer` or `consumer` once per exchange, see
+        /// - `auto` (the default): choose `producer` or `consumer` once per exchange, see
         ///   `repartition_coalesce_auto_min_gain` and `repartition_coalesce_auto_max_fanout`.
         /// - `deferred`: the input tasks send bounded bundles of small batches,
         ///   which each output stream coalesces, see `repartition_coalesce_deferred_*`.
         ///
-        /// Order-preserving, unbounded and non-hash exchanges keep the default
-        /// behaviour and show `coalesce=n/a` in `EXPLAIN` when this is set.
-        pub repartition_coalesce: Option<RepartitionCoalesce>, default = None
+        /// Order-preserving, unbounded and non-hash exchanges always coalesce on the
+        /// producer side. With the default settings `EXPLAIN` shows `coalesce=...` only on
+        /// exchanges that do not resolve to `auto(consumer)`; once any of `repartition_coalesce`,
+        /// `repartition_coalesce_auto_min_gain` or `repartition_coalesce_auto_max_fanout` is
+        /// changed, it shows the strategy of every exchange (`coalesce=n/a` when ineligible).
+        pub repartition_coalesce: Option<RepartitionCoalesce>, default = Some(RepartitionCoalesce::Auto)
 
         /// `auto` chooses `consumer` only when `min(outputs, target_partitions)` is
         /// at least this many times `min(inputs, target_partitions)`.
-        pub repartition_coalesce_auto_min_gain: ConfigNonZeroUsize, default = non_zero_usize_default(2)
+        pub repartition_coalesce_auto_min_gain: ConfigNonZeroUsize, default = non_zero_usize_default(1)
 
         /// `auto` keeps `producer` when the exchange has more output partitions than this.
         pub repartition_coalesce_auto_max_fanout: ConfigNonZeroUsize, default = non_zero_usize_default(512)

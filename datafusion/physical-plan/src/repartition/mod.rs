@@ -2445,10 +2445,16 @@ impl RepartitionExec {
         )
     }
 
-    /// The strategy `EXPLAIN` shows: only when [`Self::with_coalesce_config`] set one.
+    /// The strategy `EXPLAIN` shows: only when [`Self::with_coalesce_config`] set one, and
+    /// for the default settings only when it is not the default choice.
     fn displayed_coalesce(&self) -> Option<ResolvedCoalesce> {
-        self.coalesce_config
-            .map(|config| self.resolve_coalesce(Some(config)))
+        let config = self.coalesce_config?;
+        let resolved = self.resolve_coalesce(Some(config));
+        if config.explain_always || (resolved.eligible && !resolved.is_default_choice()) {
+            Some(resolved)
+        } else {
+            None
+        }
     }
 
     /// Return the sort expressions that are used to merge
@@ -6045,6 +6051,7 @@ mod coalesce_strategy_tests {
         let consumer = RepartitionCoalesceConfig::forced(RepartitionCoalesce::Consumer);
         assert!(display(Some(consumer)).contains(", coalesce=consumer"));
         let mut auto = RepartitionCoalesceConfig::forced(RepartitionCoalesce::Auto);
+        auto.auto_min_gain = 2;
         auto.capacity = 96;
         assert!(display(Some(auto)).contains(", coalesce=auto(consumer)"));
         auto.capacity = 2;
@@ -6056,6 +6063,21 @@ mod coalesce_strategy_tests {
                 .with_coalesce_config(consumer);
         let line = crate::displayable(&round_robin).one_line().to_string();
         assert!(line.contains(", coalesce=n/a"), "{line}");
+
+        // The default settings show only choices other than `auto(consumer)`.
+        let mut default =
+            RepartitionCoalesceConfig::from_config(&ConfigOptions::default()).unwrap();
+        default.capacity = 96;
+        assert!(!display(Some(default)).contains("coalesce="));
+        let source = TestMemoryExec::try_new_exec(&input, schema(), None)?;
+        let round_robin =
+            RepartitionExec::try_new(source, Partitioning::RoundRobinBatch(4))?
+                .with_coalesce_config(default);
+        let line = crate::displayable(&round_robin).one_line().to_string();
+        assert!(!line.contains("coalesce="), "{line}");
+        default.capacity = 96;
+        default.auto_max_fanout = 1;
+        assert!(display(Some(default)).contains(", coalesce=auto(producer)"));
         Ok(())
     }
 }

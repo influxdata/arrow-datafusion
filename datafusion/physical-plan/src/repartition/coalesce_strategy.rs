@@ -35,6 +35,9 @@ pub struct RepartitionCoalesceConfig {
     pub auto_max_fanout: usize,
     /// See `repartition_coalesce_deferred_*`.
     pub deferred: DeferredLimits,
+    /// `EXPLAIN` shows the strategy of every exchange. False only for the default session
+    /// settings, which show it only on exchanges that do not resolve to `auto(consumer)`.
+    pub explain_always: bool,
 }
 
 impl RepartitionCoalesceConfig {
@@ -44,7 +47,13 @@ impl RepartitionCoalesceConfig {
         let strategy = test_override().or(options.execution.repartition_coalesce);
         #[cfg(not(test))]
         let strategy = options.execution.repartition_coalesce;
-        Some(Self::with_strategy(options, strategy?))
+        let mut config = Self::with_strategy(options, strategy?);
+        let defaults = Self::with_strategy(&ConfigOptions::default(), config.strategy);
+        let default_strategy = ConfigOptions::default().execution.repartition_coalesce;
+        config.explain_always = Some(config.strategy) != default_strategy
+            || config.auto_min_gain != defaults.auto_min_gain
+            || config.auto_max_fanout != defaults.auto_max_fanout;
+        Some(config)
     }
 
     /// A configuration forcing `strategy`, with the thresholds of `options`.
@@ -60,6 +69,7 @@ impl RepartitionCoalesceConfig {
                 max_batches: execution.repartition_coalesce_deferred_max_batches.get(),
                 max_bytes: execution.repartition_coalesce_deferred_max_bytes.get(),
             },
+            explain_always: true,
         }
     }
 
@@ -174,6 +184,13 @@ fn choose_auto(
     CoalesceMode::Consumer
 }
 
+impl ResolvedCoalesce {
+    /// The result of the default settings on an eligible exchange.
+    pub(crate) fn is_default_choice(&self) -> bool {
+        self.eligible && self.auto && self.mode == CoalesceMode::Consumer
+    }
+}
+
 impl Display for ResolvedCoalesce {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         if !self.eligible {
@@ -204,10 +221,63 @@ mod tests {
     }
 
     fn auto(capacity: usize, inputs: usize, outputs: usize) -> String {
+        auto_with_gain(2, capacity, inputs, outputs)
+    }
+
+    fn auto_with_gain(
+        gain: usize,
+        capacity: usize,
+        inputs: usize,
+        outputs: usize,
+    ) -> String {
         let mut config = RepartitionCoalesceConfig::forced(RepartitionCoalesce::Auto);
         config.capacity = capacity;
+        config.auto_min_gain = gain;
         ResolvedCoalesce::resolve(Some(&config), &hash(outputs), false, false, inputs)
             .to_string()
+    }
+
+    #[test]
+    fn auto_with_the_default_gain_of_one() {
+        let gain = ConfigOptions::default()
+            .execution
+            .repartition_coalesce_auto_min_gain
+            .get();
+        assert_eq!(gain, 1);
+        assert_eq!(auto_with_gain(gain, 96, 96, 96), "auto(consumer)");
+        assert_eq!(auto_with_gain(gain, 96, 300, 96), "auto(consumer)");
+        assert_eq!(auto_with_gain(gain, 96, 2, 512), "auto(consumer)");
+        assert_eq!(auto_with_gain(gain, 96, 2, 513), "auto(producer)");
+        // fewer outputs than the producer side can run
+        assert_eq!(auto_with_gain(gain, 96, 16, 8), "auto(producer)");
+    }
+
+    #[test]
+    fn default_settings_are_auto_and_not_explained_always() {
+        let options = ConfigOptions::default();
+        let config = RepartitionCoalesceConfig::from_config(&options).unwrap();
+        assert_eq!(config.strategy, RepartitionCoalesce::Auto);
+        assert!(!config.explain_always);
+
+        let mut options = ConfigOptions::default();
+        options.execution.repartition_coalesce = Some(RepartitionCoalesce::Consumer);
+        assert!(
+            RepartitionCoalesceConfig::from_config(&options)
+                .unwrap()
+                .explain_always
+        );
+        let mut options = ConfigOptions::default();
+        options
+            .set(
+                "datafusion.execution.repartition_coalesce_auto_min_gain",
+                "2",
+            )
+            .unwrap();
+        assert!(
+            RepartitionCoalesceConfig::from_config(&options)
+                .unwrap()
+                .explain_always
+        );
     }
 
     #[test]
