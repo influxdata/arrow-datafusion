@@ -1,4 +1,8 @@
-# Tests for datafusion.execution.window_sorted_evaluate_complete_partitions
+# Tests for datafusion.execution.window_sorted_evaluate_complete_partitions (default true): each
+# query runs with it off, then on, with the same results.
+
+statement ok
+SET datafusion.execution.window_sorted_evaluate_complete_partitions = false;
 
 statement ok
 CREATE TABLE t AS
@@ -241,7 +245,7 @@ ORDER BY k, v;
 9 20 39 4 3 1 1 3 36 37 37
 
 statement ok
-SET datafusion.execution.window_sorted_evaluate_complete_partitions = false;
+RESET datafusion.execution.window_sorted_evaluate_complete_partitions;
 
 statement ok
 RESET datafusion.execution.batch_size;

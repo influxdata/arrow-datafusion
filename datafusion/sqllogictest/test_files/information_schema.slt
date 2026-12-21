@@ -288,7 +288,7 @@ datafusion.execution.split_file_groups_by_statistics false
 datafusion.execution.target_partitions 7
 datafusion.execution.time_zone NULL
 datafusion.execution.use_row_number_estimates_to_optimize_partitioning false
-datafusion.execution.window_sorted_evaluate_complete_partitions false
+datafusion.execution.window_sorted_evaluate_complete_partitions true
 datafusion.explain.analyze_categories all
 datafusion.explain.analyze_level dev
 datafusion.explain.format indent
@@ -462,7 +462,7 @@ datafusion.execution.split_file_groups_by_statistics false Attempt to eliminate 
 datafusion.execution.target_partitions 7 Number of partitions for query execution. Increasing partitions can increase concurrency. Defaults to the number of CPU cores on the system
 datafusion.execution.time_zone NULL The default time zone Some functions, e.g. `now`, return timestamps in this time zone. This is also used to interpret timezone-naive timestamps in comparisons and subtraction with timezone-aware timestamps.
 datafusion.execution.use_row_number_estimates_to_optimize_partitioning false Should DataFusion use row number estimates at the input to decide whether increasing parallelism is beneficial or not. By default, only exact row numbers (not estimates) are used for this decision. Setting this flag to `true` will likely produce better plans. if the source of statistics is accurate. We plan to make this the default in the future.
-datafusion.execution.window_sorted_evaluate_complete_partitions false When true, `BoundedWindowAggExec` in sorted mode evaluates the partitions that start and end inside one input batch directly on their row ranges, without per-partition buffers or state. Results are unchanged; output batch boundaries may differ. Not used when a window state observer is installed.
+datafusion.execution.window_sorted_evaluate_complete_partitions true When true, `BoundedWindowAggExec` in sorted mode evaluates the partitions that start and end inside one input batch directly on their row ranges, without per-partition buffers or state. Results are unchanged; output batch boundaries may differ. Not used when a window state observer is installed.
 datafusion.explain.analyze_categories all Which metric categories to include in "EXPLAIN ANALYZE" output. Comma-separated list of: "rows", "bytes", "timing", "uncategorized". Use "none" to show plan structure only, or "all" (default) to show everything. Metrics without a declared category are treated as "uncategorized".
 datafusion.explain.analyze_level dev Verbosity level for "EXPLAIN ANALYZE". Default is "dev" "summary" shows common metrics for high-level insights. "dev" provides deep operator-level introspection for developers.
 datafusion.explain.format indent Display format of explain. Default is "indent". When set to "tree", it will print the plan in a tree-rendered format.

@@ -1125,7 +1125,7 @@ config_namespace! {
         /// start and end inside one input batch directly on their row ranges, without
         /// per-partition buffers or state. Results are unchanged; output batch boundaries
         /// may differ. Not used when a window state observer is installed.
-        pub window_sorted_evaluate_complete_partitions: bool, default = false
+        pub window_sorted_evaluate_complete_partitions: bool, default = true
 
         /// Enables the memory-limited fallback for `NestedLoopJoinExec` join
         /// types that emit unmatched left rows in the final output (LEFT, LEFT
