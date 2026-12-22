@@ -48,6 +48,7 @@ use datafusion_expr::Operator;
 use datafusion_functions_window::rank::{dense_rank_udwf, rank_udwf};
 use datafusion_functions_window::row_number::row_number_udwf;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::window::StandardWindowExpr;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_plan::ExecutionPlan;
@@ -147,29 +148,40 @@ impl WindowTopN {
         // Step 1: Match FilterExec at the top
         let filter = plan.downcast_ref::<FilterExec>()?;
 
-        // Don't handle filters with projections
-        if filter.projection().is_some() {
-            return None;
-        }
+        // Step 2: Extract the limit from one conjunct of the predicate (rn <= K,
+        // rn < K, rn = 1, etc.); the first conjunct that rewrites wins.
+        let conjuncts = split_conjunction(filter.predicate());
+        conjuncts.iter().find_map(|conjunct| {
+            let (col_idx, limit_n) = extract_window_limit(conjunct)?;
+            let rewritten = Self::try_rewrite_input(filter, col_idx, limit_n)?;
+            // The `FilterExec` goes when it does nothing more than the limit.
+            // Otherwise it stays, whole, over the rewritten input: the other
+            // conjuncts, its projection and its fetch then apply to exactly
+            // the rows they applied to before (the rows ranked within the
+            // limit, with their ranking column), and its limit conjunct holds
+            // for every one of them. A `fetch` in particular is applied after
+            // the predicate and has nowhere else to go: a
+            // `PartitionedTopKExec` bounds rows per partition key, not in all.
+            if conjuncts.len() == 1
+                && filter.projection().is_none()
+                && filter.fetch().is_none()
+            {
+                Some(rewritten)
+            } else {
+                replace_children_if_necessary(Arc::clone(plan), vec![rewritten]).ok()
+            }
+        })
+    }
 
-        // The rewrite replaces the `FilterExec` entirely, so anything it
-        // carries beyond the predicate has to be reproduced or declined.
-        // `fetch` is applied by `FilterExec::execute` *after* the predicate,
-        // and the rewritten plan has nowhere to put it: a
-        // `PartitionedTopKExec` bounds rows per partition, which is not the
-        // same as a row limit over the filtered output. Declining keeps the
-        // rule from silently returning more rows than were asked for.
-        //
-        // The default rule list runs `LimitPushdown` after this rule, so no
-        // plan reaches here with a fetch today. The guard is cheap insurance
-        // for pipelines that reorder the two.
-        if filter.fetch().is_some() {
-            return None;
-        }
-
-        // Step 2: Extract limit from predicate (rn <= K, rn < K, etc.)
-        let (col_idx, limit_n) = extract_window_limit(filter.predicate())?;
-
+    /// The input of `filter` rewritten to keep the rows whose ranking column,
+    /// column `col_idx` of the filter's input, is at most `limit_n`, with that
+    /// column: the `[ProjectionExec] → BoundedWindowAggExec` below it over a
+    /// `PartitionedTopKExec`, or the operator alone.
+    fn try_rewrite_input(
+        filter: &FilterExec,
+        col_idx: usize,
+        limit_n: usize,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
         // A predicate such as `rn < 1` (or the flipped `1 > rn`) yields a fetch of
         // 0. `ROW_NUMBER`/`RANK`/`DENSE_RANK` are always >= 1, so no row can satisfy
         // it and the correct result is empty. `PartitionedTopKExec` requires `k > 0`
@@ -351,13 +363,19 @@ impl PhysicalOptimizerRule for WindowTopN {
 /// | `Column(idx) < Literal(N)` | `(idx, N-1)` |
 /// | `Literal(N) >= Column(idx)` | `(idx, N)` |
 /// | `Literal(N) > Column(idx)` | `(idx, N-1)` |
+/// | `Column(idx) = Literal(1)`, `Literal(1) = Column(idx)` | `(idx, 1)` |
+///
+/// A ranking function is at least 1, so `= 1` keeps the same rows as `<= 1`.
+/// Equality with a larger value keeps fewer rows than the top N and is not
+/// matched.
 ///
 /// # Examples
 ///
 /// - `rn <= 5` → `Some((2, 5))` (assuming rn is column index 2)
 /// - `rn < 3` → `Some((2, 2))`
 /// - `10 >= rn` → `Some((2, 10))`
-/// - `rn = 1` → `None` (equality not supported)
+/// - `rn = 1` → `Some((2, 1))`
+/// - `rn = 2` → `None` (equality is only matched with 1)
 /// - `val <= 5` → `Some((1, 5))` (caller must verify it's a window column)
 fn extract_window_limit(
     predicate: &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
@@ -376,6 +394,7 @@ fn extract_window_limit(
         return match *op {
             Operator::LtEq => Some((col.index(), n)),
             Operator::Lt => Some((col.index(), n - 1)),
+            Operator::Eq if n == 1 => Some((col.index(), 1)),
             _ => None,
         };
     }
@@ -389,6 +408,7 @@ fn extract_window_limit(
         return match *op {
             Operator::GtEq => Some((col.index(), n)),
             Operator::Gt => Some((col.index(), n - 1)),
+            Operator::Eq if n == 1 => Some((col.index(), 1)),
             _ => None,
         };
     }

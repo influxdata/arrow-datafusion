@@ -329,8 +329,9 @@ physical_plan
 01)ProjectionExec: expr=[id@0 as id, pk@1 as pk, val@2 as val, row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as rn, rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 as rnk]
 02)--FilterExec: row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 <= 3 AND rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 <= 3
 03)----BoundedWindowAggExec: wdw=[row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-04)------SortExec: expr=[pk@1 ASC NULLS LAST, val@2 ASC NULLS LAST], preserve_partitioning=[false]
-05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+04)------RepartitionExec: partitioning=Hash([pk@1], 4), input_partitions=1, maintains_sort_order=true
+05)--------PartitionedTopKExec: fn=row_number, fetch=3, partition=[pk@1], order=[val@2 ASC NULLS LAST]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Sibling safety: an aggregate sibling (SUM) is computed over the pruned
 # input, so the rule must NOT fire even though the filter is on ROW_NUMBER.
@@ -955,8 +956,8 @@ CREATE TABLE window_topn_rank_eq_t (id INT, pk INT, val INT) AS VALUES
   (1, 1, 10), (2, 1, 20), (3, 1, 30),
   (4, 2, 5),  (5, 2, 15), (6, 2, 25);
 
-# Test R12: `rk = 1` — correct results, but plan should still contain
-# FilterExec + SortExec (rule did NOT fire).
+# Test R12: `rk = 1` — a rank is at least 1, so this is `rk <= 1`: the rule
+# fires, keeping every row tied at rank 1.
 query III rowsort
 SELECT id, pk, val FROM (
   SELECT *, RANK() OVER (PARTITION BY pk ORDER BY val) as rk FROM window_topn_rank_eq_t
@@ -977,10 +978,8 @@ logical_plan
 04)------TableScan: window_topn_rank_eq_t projection=[id, pk, val]
 physical_plan
 01)ProjectionExec: expr=[id@0 as id, pk@1 as pk, val@2 as val, rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as rk]
-02)--FilterExec: rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 = 1
-03)----BoundedWindowAggExec: wdw=[rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-04)------SortExec: expr=[pk@1 ASC NULLS LAST, val@2 ASC NULLS LAST], preserve_partitioning=[false]
-05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+02)--PartitionedTopKExec: fn=rank, fetch=1, partition=[pk@1], order=[val@2 ASC NULLS LAST], emit=[rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
 DROP TABLE window_topn_rank_eq_t;
@@ -1690,3 +1689,96 @@ SET datafusion.optimizer.enable_window_topn = false;
 
 statement ok
 DROP TABLE window_topn_shift;
+
+
+# "Latest row per key": `rn = 1` as one conjunct of several, under a projection.
+# The other conjuncts apply to the latest row of each key, never pick the latest
+# row that passes them, so the filter is kept whole over the rewritten input.
+# Results are compared with the rule off. `t DESC` puts a NULL first.
+statement ok
+CREATE TABLE latest_t (k VARCHAR, t INT, state VARCHAR, other VARCHAR) AS VALUES
+  ('a', 1, 'X', 'p'), ('a', 3, 'Y', 'q'), ('a', 2, 'X', 'r'),
+  ('b', 5, 'X', 's'), ('b', 4, 'Y', 't'),
+  ('c', NULL, 'Y', 'u'), ('c', 9, 'X', 'v'),
+  ('d', 7, 'Y', 'w'),
+  ('e', NULL, 'X', 'x'), ('e', 1, 'X', 'y'),
+  ('f', 10, 'X', 'z'), ('f', 10, 'X', 'z'), ('f', 8, 'Y', 'zz');
+
+statement ok
+SET datafusion.optimizer.enable_window_topn = true;
+
+query TT
+EXPLAIN SELECT k, t, other FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM latest_t
+) WHERE rn = 1 AND state = 'X';
+----
+logical_plan
+01)Projection: latest_t.k, latest_t.t, latest_t.other
+02)--Filter: row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(1) AND latest_t.state = Utf8View("X")
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------TableScan: latest_t projection=[k, t, state, other]
+physical_plan
+01)FilterExec: row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 = 1 AND state@2 = X, projection=[k@0, t@1, other@3]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+03)----PartitionedTopKExec: fn=row_number, fetch=1, partition=[k@0], order=[t@1 DESC], emit=[row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TIT rowsort
+SELECT k, t, other FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM latest_t
+) WHERE rn = 1 AND state = 'X';
+----
+b 5 s
+e NULL x
+f 10 z
+
+query TIT rowsort
+SELECT k, t, other FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t ASC) AS rn FROM latest_t
+) WHERE state = 'X' AND 1 = rn;
+----
+a 1 p
+c 9 v
+e 1 y
+
+# A sibling that reads following rows keeps the window: no rewrite.
+query TT
+EXPLAIN SELECT k, t FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn,
+    LAG(t) OVER (PARTITION BY k ORDER BY t DESC) AS prev FROM latest_t
+) WHERE rn = 1 AND prev IS NULL;
+----
+logical_plan
+01)Projection: latest_t.k, latest_t.t
+02)--Filter: row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(1) AND lag(latest_t.t) PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW IS NULL
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, lag(latest_t.t) PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------TableScan: latest_t projection=[k, t]
+physical_plan
+01)FilterExec: row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 = 1 AND lag(latest_t.t) PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 IS NULL, projection=[k@0, t@1]
+02)--BoundedWindowAggExec: wdw=[row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, lag(latest_t.t) PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "lag(latest_t.t) PARTITION BY [latest_t.k] ORDER BY [latest_t.t DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Int32 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+03)----SortExec: expr=[k@0 ASC NULLS LAST, t@1 DESC], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.optimizer.enable_window_topn = false;
+
+query TIT rowsort
+SELECT k, t, other FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM latest_t
+) WHERE rn = 1 AND state = 'X';
+----
+b 5 s
+e NULL x
+f 10 z
+
+query TIT rowsort
+SELECT k, t, other FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t ASC) AS rn FROM latest_t
+) WHERE state = 'X' AND 1 = rn;
+----
+a 1 p
+c 9 v
+e 1 y
+
+statement ok
+DROP TABLE latest_t;

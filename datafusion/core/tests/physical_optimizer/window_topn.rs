@@ -22,14 +22,14 @@ use datafusion_functions_window::rank::{dense_rank_udwf, rank_udwf};
 use datafusion_functions_window::row_number::row_number_udwf;
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
 use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, col, lit};
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal, col, lit};
 use datafusion_physical_expr::window::StandardWindowExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::window_topn::WindowTopN;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::displayable;
-use datafusion_physical_plan::filter::FilterExec;
+use datafusion_physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion_physical_plan::metrics::MetricValue;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::ProjectionExec;
@@ -908,33 +908,93 @@ async fn partitioned_topk_exec_exposes_metrics() -> Result<()> {
     Ok(())
 }
 
-/// `FilterExec::fetch` is applied after the predicate, and the rewritten plan
-/// has nowhere to carry it — a `PartitionedTopKExec` bounds rows *per
-/// partition*, which is a different thing. The rule must decline rather than
-/// return more rows than were asked for.
+/// `FilterExec::fetch` is applied after the predicate, and a
+/// `PartitionedTopKExec` bounds rows *per partition*, which is a different
+/// thing: the rule keeps the `FilterExec`, fetch and all, over the rewritten
+/// input rather than drop it and return more rows than were asked for.
 ///
 /// Not reachable from the default rule list, which runs `LimitPushdown` after
 /// `WindowTopN`; this pins the behaviour for pipelines that reorder the two.
 #[test]
-fn filter_with_fetch_is_declined() -> Result<()> {
+fn filter_with_fetch_is_kept_over_the_rewrite() -> Result<()> {
     let filter = build_window_topn_plan(3, Operator::LtEq)?;
-
-    // Non-vacuity: without the fetch, this very shape is rewritten.
-    assert!(
-        find_partitioned_topk(&optimize(Arc::clone(&filter))?).is_some(),
-        "the fixture must be a shape the rule rewrites, or the assertion below \
-         would hold for the wrong reason"
-    );
-
     let with_fetch = filter
         .with_fetch(Some(1))
         .expect("FilterExec accepts a fetch");
     let optimized = optimize(Arc::clone(&with_fetch))?;
-    assert_eq!(
-        plan_str(optimized.as_ref()),
-        plan_str(with_fetch.as_ref()),
-        "a FilterExec carrying a fetch must be left alone"
+    let top = optimized
+        .downcast_ref::<FilterExec>()
+        .expect("the FilterExec stays on top");
+    assert_eq!(top.fetch(), Some(1));
+    assert!(
+        top.input().downcast_ref::<PartitionedTopKExec>().is_some(),
+        "{}",
+        plan_str(optimized.as_ref())
     );
+    Ok(())
+}
+
+/// A filter whose limit on the ranking column is one conjunct of several, or
+/// `= 1`, or that projects, is kept over the rewritten input; one that is
+/// nothing but the limit is removed.
+#[test]
+fn filter_conjuncts_and_projection_are_kept_over_the_rewrite() -> Result<()> {
+    let filter = build_window_topn_plan(1, Operator::Eq)?;
+    let filter = filter.downcast_ref::<FilterExec>().unwrap();
+    // `rn = 1` alone: rewritten, the filter removed.
+    let alone = optimize(Arc::new(filter.clone()))?;
+    assert!(
+        find_partitioned_topk(&alone).is_some(),
+        "{}",
+        plan_str(alone.as_ref())
+    );
+    assert!(alone.downcast_ref::<FilterExec>().is_none());
+
+    // `rn = 1 AND val > 0`: rewritten, the filter kept whole.
+    let schema = filter.input().schema();
+    let val = col("val", &schema)?;
+    let other = Arc::new(BinaryExpr::new(
+        val,
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+    )) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+    let both = Arc::new(BinaryExpr::new(
+        Arc::clone(filter.predicate()),
+        Operator::And,
+        other,
+    ));
+    let with_other: Arc<dyn ExecutionPlan> =
+        Arc::new(FilterExecBuilder::new(both, Arc::clone(filter.input())).build()?);
+    let optimized = optimize(Arc::clone(&with_other))?;
+    let top = optimized.downcast_ref::<FilterExec>().expect("kept");
+    assert_eq!(
+        top.predicate().to_string(),
+        with_other
+            .downcast_ref::<FilterExec>()
+            .unwrap()
+            .predicate()
+            .to_string()
+    );
+    assert!(find_partitioned_topk(&optimized).is_some());
+
+    // `rn = 1` with a projection: rewritten, the filter kept with it.
+    let projected: Arc<dyn ExecutionPlan> = Arc::new(
+        FilterExecBuilder::new(
+            Arc::clone(filter.predicate()),
+            Arc::clone(filter.input()),
+        )
+        .apply_projection(Some(vec![0, 1]))?
+        .build()?,
+    );
+    let optimized = optimize(Arc::clone(&projected))?;
+    assert_eq!(optimized.schema(), projected.schema());
+    let top = optimized.downcast_ref::<FilterExec>().expect("kept");
+    assert!(top.projection().is_some());
+    assert!(find_partitioned_topk(&optimized).is_some());
+
+    // `rn = 2` is not a top-N.
+    let eq_two = build_window_topn_plan(2, Operator::Eq)?;
+    assert!(find_partitioned_topk(&optimize(eq_two)?).is_none());
     Ok(())
 }
 
