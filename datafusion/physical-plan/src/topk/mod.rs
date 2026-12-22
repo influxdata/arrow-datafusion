@@ -7,11 +7,12 @@
 use arrow::{
     array::{Array, AsArray},
     compute::{
-        FilterBuilder, interleave_record_batch, prep_null_mask_filter, take_record_batch,
+        FilterBuilder, SortColumn, SortOptions, interleave_record_batch,
+        lexsort_to_indices, prep_null_mask_filter, take_record_batch,
     },
     row::{RowConverter, Rows, SortField},
 };
-use datafusion_expr::{ColumnarValue, Operator};
+use datafusion_expr::{ColumnarValue, EmitTo, Operator};
 use std::borrow::Borrow;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -21,6 +22,8 @@ use super::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     RecordOutput,
 };
+use crate::aggregates::group_values::{GroupValues, new_group_values};
+use crate::aggregates::order::GroupClustering;
 use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
@@ -1274,8 +1277,15 @@ impl RecordBatchStore {
         if uses == 0 {
             return Ok(());
         }
-        let gather_idx = UInt32Array::from_iter_values(rows.iter().copied());
-        let mut entry = self.register(take_record_batch(batch, &gather_idx)?);
+        // `rows` ascend without repeats, so as many rows as the batch has are
+        // all of it, in order: keep the batch rather than copy it.
+        let gathered = if rows.len() == batch.num_rows() {
+            batch.clone()
+        } else {
+            let gather_idx = UInt32Array::from_iter_values(rows.iter().copied());
+            take_record_batch(batch, &gather_idx)?
+        };
+        let mut entry = self.register(gathered);
         debug_assert_eq!(
             entry.id, id,
             "the id handed to the slots must be the id the gather got"
@@ -1392,7 +1402,7 @@ impl RecordBatchStore {
     /// the store never got.
     fn compact<P: StoreSlots>(
         &mut self,
-        partitions: &mut HashMap<Vec<u8>, P>,
+        partitions: &mut P,
         live_slots: usize,
         batch_size: usize,
     ) -> Result<()> {
@@ -1416,7 +1426,7 @@ impl RecordBatchStore {
             // `values()` and `values_mut()` in the same order, and
             // `StoreSlots` requires `store_rows` and `repoint` to agree.
             let mut coords: Vec<(usize, usize)> = Vec::with_capacity(live_slots);
-            for at in partitions.values().flat_map(P::store_rows) {
+            for at in partitions.store_rows() {
                 let pos = *array_pos
                     .get(&at.batch_id)
                     .expect("a live slot's batch_id is present in the store");
@@ -1450,23 +1460,21 @@ impl RecordBatchStore {
         };
 
         let mut moved_to = 0usize;
-        for partition in partitions.values_mut() {
-            partition.repoint(|at| {
-                #[cfg(debug_assertions)]
-                assert_eq!(
-                    walked[moved_to], at,
-                    "store_rows and repoint must visit slots in the same order"
-                );
-                #[cfg(not(debug_assertions))]
-                let _ = at;
-                let new_place = StoreRef {
-                    batch_id: first_id + (moved_to / batch_size) as u32,
-                    row: (moved_to % batch_size) as u32,
-                };
-                moved_to += 1;
-                new_place
-            });
-        }
+        partitions.repoint(|at| {
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                walked[moved_to], at,
+                "store_rows and repoint must visit slots in the same order"
+            );
+            #[cfg(not(debug_assertions))]
+            let _ = at;
+            let new_place = StoreRef {
+                batch_id: first_id + (moved_to / batch_size) as u32,
+                row: (moved_to % batch_size) as u32,
+            };
+            moved_to += 1;
+            new_place
+        });
         debug_assert_eq!(moved_to, live_slots, "repoint must visit every slot");
         self.clear();
         for (chunk_idx, (batch, uses)) in chunks.into_iter().enumerate() {
@@ -1534,6 +1542,33 @@ trait StoreSlots {
     /// Rewrite where every retained row lives through `moved_to`, called once
     /// per slot in [`Self::store_rows`] order.
     fn repoint(&mut self, moved_to: impl FnMut(StoreRef) -> StoreRef);
+}
+
+/// Every partition's slots, in the map's iteration order, which is the same
+/// for `values` and `values_mut` while the map is not modified.
+impl<P: StoreSlots> StoreSlots for HashMap<Vec<u8>, P> {
+    fn store_rows(&self) -> impl Iterator<Item = StoreRef> + '_ {
+        self.values().flat_map(P::store_rows)
+    }
+
+    fn repoint(&mut self, mut moved_to: impl FnMut(StoreRef) -> StoreRef) {
+        for partition in self.values_mut() {
+            partition.repoint(&mut moved_to);
+        }
+    }
+}
+
+/// One retained row per slot, in slot order: [`PartitionedTop1`]'s slots.
+impl StoreSlots for Vec<StoreRef> {
+    fn store_rows(&self) -> impl Iterator<Item = StoreRef> + '_ {
+        self.iter().copied()
+    }
+
+    fn repoint(&mut self, mut moved_to: impl FnMut(StoreRef) -> StoreRef) {
+        for at in self.iter_mut() {
+            *at = moved_to(*at);
+        }
+    }
 }
 
 /// The store entry a partitioned operator's `insert_batch` is filling, from
@@ -2185,6 +2220,257 @@ impl PartitionedTopK {
     /// [`PartitionedTopKCore::allocated_size`].
     fn size(&self) -> usize {
         size_of::<Self>() + self.core.allocated_size()
+    }
+}
+
+/// [`PartitionedTopK`] for `K = 1`: the first row of each partition by the
+/// ORDER BY, as `ROW_NUMBER() ... = 1` keeps.
+///
+/// With one row per partition there is nothing to order within a partition, so
+/// a partition needs no heap: only its best ORDER BY key so far and where that
+/// row lives. Partitions are numbered densely by the grouping machinery of
+/// aggregation ([`GroupValues`]), which hashes a batch's key columns in one
+/// vectorized pass and stores the distinct keys by type. Each partition is then
+/// an index into flat vectors: its key's span in one shared buffer of
+/// row-encoded ORDER BY keys, and its row's [`StoreRef`]. A new partition
+/// allocates nothing of its own, which is what makes input with about one row
+/// per partition cost no more than sorting it.
+///
+/// Rows tied on the ORDER BY keep the first one seen, as the heap does.
+pub(crate) struct PartitionedTop1 {
+    output_schema: SchemaRef,
+    emit_ranks: bool,
+    metrics: TopKMetrics,
+    reservation: MemoryReservation,
+    /// ORDER BY expressions (excludes PARTITION BY).
+    expr: LexOrdering,
+    /// Encoder for the ORDER BY columns, whose encoding is compared.
+    row_converter: RowConverter,
+    /// Scratch row buffer for the ORDER BY encoding, reused across batches.
+    scratch_rows: Rows,
+    /// PARTITION BY expressions.
+    partition_exprs: Vec<Arc<dyn PhysicalExpr>>,
+    /// Their sort options, by which `emit` orders the partitions.
+    partition_options: Vec<SortOptions>,
+    /// The distinct partition keys, numbered in order of first appearance.
+    group_values: Box<dyn GroupValues>,
+    /// Each row's partition number in the current batch; reused.
+    groups: Vec<usize>,
+    /// Row-encoded ORDER BY keys of the retained rows, one span per partition.
+    keys: Vec<u8>,
+    /// Each partition's key span in `keys`: start and length.
+    key_spans: Vec<(usize, usize)>,
+    /// Bytes of `keys` no span covers any more, left by replaced keys that
+    /// did not fit their old span.
+    dead_key_bytes: usize,
+    /// Where each partition's retained row lives in `store`.
+    slots: Vec<StoreRef>,
+    store: RecordBatchStore,
+    /// Rows of the batch being inserted that were admitted, ascending.
+    admitted_rows: Vec<u32>,
+    batch_size: usize,
+}
+
+impl PartitionedTop1 {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn try_new(
+        partition_id: usize,
+        schema: &SchemaRef,
+        partition_exprs: Vec<Arc<dyn PhysicalExpr>>,
+        partition_options: Vec<SortOptions>,
+        order_expr: LexOrdering,
+        batch_size: usize,
+        runtime: &Arc<RuntimeEnv>,
+        metrics: &ExecutionPlanMetricsSet,
+        ranked_schema: Option<SchemaRef>,
+    ) -> Result<Self> {
+        let reservation = MemoryConsumer::new(format!("PartitionedTop1[{partition_id}]"))
+            .register(&runtime.memory_pool);
+        let row_converter = RowConverter::new(build_sort_fields(&order_expr, schema)?)?;
+        let scratch_rows =
+            row_converter.empty_rows(batch_size, ESTIMATED_BYTES_PER_ROW * batch_size);
+        let key_schema = Arc::new(Schema::new(
+            partition_exprs
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    Ok(arrow::datatypes::Field::new(
+                        format!("pk{i}"),
+                        e.data_type(schema)?,
+                        e.nullable(schema)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ));
+        let group_values = new_group_values(key_schema, &GroupClustering::None)?;
+        Ok(Self {
+            emit_ranks: ranked_schema.is_some(),
+            output_schema: ranked_schema.unwrap_or_else(|| Arc::clone(schema)),
+            metrics: TopKMetrics::new(metrics, partition_id),
+            reservation,
+            expr: order_expr,
+            row_converter,
+            scratch_rows,
+            partition_exprs,
+            partition_options,
+            group_values,
+            groups: Vec::new(),
+            keys: Vec::new(),
+            key_spans: Vec::new(),
+            dead_key_bytes: 0,
+            slots: Vec::new(),
+            store: RecordBatchStore::new(),
+            admitted_rows: Vec::new(),
+            batch_size,
+        })
+    }
+
+    /// Number the rows' partitions, encode their ORDER BY keys, keep each row
+    /// that is the first of a new partition or beats its partition's row, then
+    /// gather the kept rows into the store.
+    pub(crate) fn insert_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
+        let _timer = elapsed_compute.timer();
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            return Ok(());
+        }
+
+        let pk_arrays: Vec<ArrayRef> = self
+            .partition_exprs
+            .iter()
+            .map(|e| e.evaluate(batch).and_then(|v| v.into_array(num_rows)))
+            .collect::<Result<_>>()?;
+        self.group_values.intern(&pk_arrays, &mut self.groups)?;
+        let ob_arrays: Vec<ArrayRef> = self
+            .expr
+            .iter()
+            .map(|e| e.expr.evaluate(batch).and_then(|v| v.into_array(num_rows)))
+            .collect::<Result<_>>()?;
+        self.scratch_rows.clear();
+        self.row_converter
+            .append(&mut self.scratch_rows, &ob_arrays)?;
+
+        self.admitted_rows.clear();
+        let mut pending = self.store.pending();
+        let mut replacements = 0usize;
+        for (row, &group) in self.groups.iter().enumerate() {
+            let key = self.scratch_rows.row(row);
+            let key = key.as_ref();
+            let at = StoreRef {
+                batch_id: pending.id,
+                row: self.admitted_rows.len() as u32,
+            };
+            if group == self.slots.len() {
+                // Partitions are numbered in order of first appearance, so the
+                // first row of a new one has the next number.
+                self.key_spans.push((self.keys.len(), key.len()));
+                self.keys.extend_from_slice(key);
+                self.slots.push(at);
+            } else {
+                let (start, len) = self.key_spans[group];
+                if key >= &self.keys[start..start + len] {
+                    continue;
+                }
+                if key.len() <= len {
+                    self.keys[start..start + key.len()].copy_from_slice(key);
+                    self.dead_key_bytes += len - key.len();
+                    self.key_spans[group] = (start, key.len());
+                } else {
+                    self.dead_key_bytes += len;
+                    self.key_spans[group] = (self.keys.len(), key.len());
+                    self.keys.extend_from_slice(key);
+                }
+                let evicted = std::mem::replace(&mut self.slots[group], at);
+                self.store.release(&mut pending, evicted.batch_id);
+                replacements += 1;
+            }
+            pending.uses += 1;
+            self.admitted_rows.push(row as u32);
+        }
+        if self.dead_key_bytes > self.keys.len() / 2 {
+            self.compact_keys();
+        }
+
+        self.store
+            .insert_rows(batch, &self.admitted_rows, pending)?;
+        if replacements > 0 {
+            self.metrics.row_replacements.add(replacements);
+        }
+        let live_slots = self.slots.len();
+        self.store
+            .compact(&mut self.slots, live_slots, self.batch_size)?;
+        self.reservation.try_resize(self.size())?;
+        Ok(())
+    }
+
+    /// Rewrite `keys` to hold only the spans' bytes.
+    fn compact_keys(&mut self) {
+        let mut keys = Vec::with_capacity(self.keys.len() - self.dead_key_bytes);
+        for span in &mut self.key_spans {
+            let (start, len) = *span;
+            *span = (keys.len(), len);
+            keys.extend_from_slice(&self.keys[start..start + len]);
+        }
+        self.keys = keys;
+        self.dead_key_bytes = 0;
+    }
+
+    /// Emit the retained rows ordered by the partition keys; each is its
+    /// partition's first row, so its `ROW_NUMBER()` is 1.
+    pub(crate) fn emit(mut self) -> Result<SendableRecordBatchStream> {
+        let timer = self.metrics.baseline.elapsed_compute().timer();
+        let partitions = self.slots.len();
+        let order: Vec<u32> = if partitions == 0 {
+            Vec::new()
+        } else {
+            let pk_arrays = self.group_values.emit(EmitTo::All)?;
+            let columns: Vec<SortColumn> = pk_arrays
+                .into_iter()
+                .zip(&self.partition_options)
+                .map(|(values, options)| SortColumn {
+                    values,
+                    options: Some(*options),
+                })
+                .collect();
+            lexsort_to_indices(&columns, None)?.values().to_vec()
+        };
+        drop(timer);
+        let Self {
+            output_schema,
+            emit_ranks,
+            metrics,
+            reservation,
+            slots,
+            store,
+            batch_size,
+            ..
+        } = self;
+        EmitState::stream(
+            output_schema,
+            emit_ranks,
+            metrics,
+            reservation,
+            batch_size,
+            &store,
+            order.into_iter().map(|group| (slots[group as usize], 1)),
+            partitions,
+        )
+    }
+
+    /// Memory held: the encoders, the partition keys, the retained ORDER BY
+    /// keys and slots, and every batch the store pins.
+    fn size(&self) -> usize {
+        size_of::<Self>()
+            + self.row_converter.size()
+            + self.scratch_rows.size()
+            + self.group_values.size()
+            + self.groups.allocated_size()
+            + self.keys.allocated_size()
+            + self.key_spans.allocated_size()
+            + self.slots.allocated_size()
+            + self.admitted_rows.allocated_size()
+            + self.store.size()
     }
 }
 
@@ -4660,6 +4946,101 @@ mod tests {
             ],
             &results
         );
+        Ok(())
+    }
+
+    /// [`PartitionedTop1`] keeps exactly the rows the heap keeps with `K = 1`,
+    /// in the same order, over many batches with rows tied on the ORDER BY, null
+    /// partition keys, a descending partition order, and ORDER BY keys of varying
+    /// length. A key that replaces a shorter one moves to the end of the key
+    /// buffer, and every row beating the last one makes the store compact, so
+    /// both rewrites run.
+    #[tokio::test]
+    async fn partitioned_top1_matches_the_heap() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int32, true),
+            Field::new("val", DataType::Utf8, false),
+            Field::new("row", DataType::Int32, false),
+        ]));
+        let pk = col("pk", schema.as_ref())?;
+        let partition_ordering = [PhysicalSortExpr {
+            expr: Arc::clone(&pk),
+            options: SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+        }];
+        let order_expr = LexOrdering::from([PhysicalSortExpr {
+            expr: col("val", schema.as_ref())?,
+            options: SortOptions {
+                descending: true,
+                nulls_first: true,
+            },
+        }]);
+        // Values grow over the input and with it in length, so later rows win and
+        // their keys outgrow the ones they replace; every seventh row ties an
+        // earlier value of its partition.
+        let batches: Vec<RecordBatch> = (0..12)
+            .map(|b| {
+                let rows: Vec<i32> = (b * 50..(b + 1) * 50).collect();
+                let pks: Vec<Option<i32>> = rows
+                    .iter()
+                    .map(|r| (r % 11 != 0).then_some(r % 17))
+                    .collect();
+                let vals: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let v = if r % 7 == 0 { r - 7 } else { *r };
+                        "x".repeat((v / 100) as usize) + &format!("{v:04}")
+                    })
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(pks)),
+                        Arc::new(StringArray::from(vals)),
+                        Arc::new(Int32Array::from(rows)),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let runtime = Arc::new(RuntimeEnv::default());
+        let mut heap = PartitionedTopK::try_new(
+            0,
+            &schema,
+            vec![Arc::clone(&pk)],
+            build_sort_fields(&partition_ordering, &schema)?,
+            order_expr.clone(),
+            1,
+            8,
+            &runtime,
+            &ExecutionPlanMetricsSet::new(),
+            None,
+        )?;
+        let mut top1 = PartitionedTop1::try_new(
+            0,
+            &schema,
+            vec![pk],
+            vec![partition_ordering[0].options],
+            order_expr,
+            8,
+            &runtime,
+            &ExecutionPlanMetricsSet::new(),
+            None,
+        )?;
+        for batch in &batches {
+            heap.insert_batch(batch)?;
+            top1.insert_batch(batch)?;
+        }
+        let expected: Vec<_> = heap.emit()?.try_collect().await?;
+        let actual: Vec<_> = top1.emit()?.try_collect().await?;
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&actual)?.to_string(),
+            arrow::util::pretty::pretty_format_batches(&expected)?.to_string(),
+        );
+        assert_eq!(actual.iter().map(|b| b.num_rows()).sum::<usize>(), 18);
         Ok(())
     }
 

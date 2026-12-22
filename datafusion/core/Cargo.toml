@@ -268,6 +268,10 @@ name = "topk_repartition"
 
 [[bench]]
 harness = false
+name = "window_topn"
+
+[[bench]]
+harness = false
 name = "scalar"
 
 [[bench]]

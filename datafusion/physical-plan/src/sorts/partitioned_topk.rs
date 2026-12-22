@@ -38,8 +38,8 @@ use futures::TryStreamExt;
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::topk::{
-    PartitionedTopK, PartitionedTopKDenseRank, PartitionedTopKRank, build_sort_fields,
-    partitioned_topk_output_schema,
+    PartitionedTop1, PartitionedTopK, PartitionedTopKDenseRank, PartitionedTopKRank,
+    build_sort_fields, partitioned_topk_output_schema,
 };
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use crate::{
@@ -505,6 +505,10 @@ impl ExecutionPlan for PartitionedTopKExec {
 
         let partition_sort_fields =
             build_sort_fields(&self.expr[..self.partition_prefix_len], &schema)?;
+        let partition_options: Vec<SortOptions> = self.expr[..self.partition_prefix_len]
+            .iter()
+            .map(|e| e.options)
+            .collect();
 
         let partition_exprs: Vec<Arc<dyn PhysicalExpr>> = self.expr
             [..self.partition_prefix_len]
@@ -532,6 +536,7 @@ impl ExecutionPlan for PartitionedTopKExec {
                 schema,
                 partition_exprs,
                 partition_sort_fields,
+                partition_options,
                 order_expr,
                 fetch,
                 fn_kind,
@@ -590,6 +595,7 @@ async fn do_partitioned_topk(
     schema: SchemaRef,
     partition_exprs: Vec<Arc<dyn PhysicalExpr>>,
     partition_sort_fields: Vec<SortField>,
+    partition_options: Vec<SortOptions>,
     order_expr: LexOrdering,
     fetch: usize,
     fn_kind: WindowFnKind,
@@ -599,6 +605,24 @@ async fn do_partitioned_topk(
     ranked_schema: Option<SchemaRef>,
 ) -> Result<SendableRecordBatchStream> {
     match fn_kind {
+        WindowFnKind::RowNumber if fetch == 1 => {
+            let mut state = PartitionedTop1::try_new(
+                partition_id,
+                &schema,
+                partition_exprs,
+                partition_options,
+                order_expr,
+                batch_size,
+                &runtime,
+                &metrics_set,
+                ranked_schema,
+            )?;
+            while let Some(batch) = input.next().await {
+                state.insert_batch(&batch?)?;
+            }
+            drop(input);
+            state.emit()
+        }
         WindowFnKind::RowNumber => {
             let mut state = PartitionedTopK::try_new(
                 partition_id,
