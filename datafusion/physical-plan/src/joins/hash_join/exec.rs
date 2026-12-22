@@ -3350,17 +3350,22 @@ fn build_in_memory(
             .map(|arr| arr.get_array_memory_size())
             .sum::<usize>();
 
-        // The partitions of a partitioned build share the limits: their filters are
-        // merged into one IN list only when all the lists together fit them, and an IN
-        // list that does not fit is turned back into a hash table while every probe
-        // stream waits on the filter. A partition past its share of the limits builds
-        // its hash table's pruning bitmap now, in parallel with the others.
+        // The partitions of a partitioned build share the distinct-values limit: their
+        // filters are merged into one IN list only when all the lists together fit it,
+        // and an IN list that does not fit is turned back into a hash table while every
+        // probe stream waits on the filter. A partition past its share builds its hash
+        // table's pruning bitmap now, in parallel with the others.
+        //
+        // The size limit is not shared. `estimated_size` is the memory of the
+        // partition's build keys, every row with its duplicates and buffer capacity, not
+        // of the values its list holds, so it does not add up across partitions as the
+        // merged list does: a partition of a few distinct keys over many rows would be
+        // refused its list by a share. The distinct-values share already bounds the
+        // merged list; the size limit stays a per-partition guard on the keys copied.
         let in_list_partitions = in_list_partitions.max(1);
         let pushdown_inlist = !left_values.is_empty()
             && !left_values[0].is_empty()
-            && estimated_size
-                <= config.optimizer.hash_join_inlist_pushdown_max_size
-                    / in_list_partitions
+            && estimated_size <= config.optimizer.hash_join_inlist_pushdown_max_size
             && map.num_of_distinct_key()
                 <= config
                     .optimizer
@@ -4347,6 +4352,36 @@ mod tests {
         assert_eq!(strategy(&of_two), "in_list");
         let (of_four, _) = collect_build(keys(), true, config, 4).await?;
         assert_eq!(strategy(&of_four), "map");
+        Ok(())
+    }
+
+    /// The size limit is not shared: a partition whose keys fit it alone pushes
+    /// its list however many partitions there are, within its share of the
+    /// distinct values.
+    #[tokio::test]
+    async fn partitioned_builds_each_take_the_whole_in_list_size_limit() -> Result<()> {
+        // Many rows of few distinct keys, as a partition of a join's build side.
+        let keys = || {
+            Arc::new(Int32Array::from_iter_values((0..1024).map(|i| i % 3))) as ArrayRef
+        };
+        let mut config = ConfigOptions::default();
+        config
+            .optimizer
+            .hash_join_inlist_pushdown_max_distinct_values = 1024;
+        config.optimizer.hash_join_inlist_pushdown_max_size =
+            keys().get_array_memory_size();
+        for partitions in [1, 2, 96] {
+            let (data, _) =
+                collect_build(keys(), true, config.clone(), partitions).await?;
+            assert!(
+                matches!(data.membership(), PushdownStrategy::InList(_)),
+                "{partitions} partitions"
+            );
+        }
+        // Keys past the limit build a hash lookup.
+        config.optimizer.hash_join_inlist_pushdown_max_size -= 1;
+        let (data, _) = collect_build(keys(), true, config, 1).await?;
+        assert!(matches!(data.membership(), PushdownStrategy::Map(..)));
         Ok(())
     }
 
