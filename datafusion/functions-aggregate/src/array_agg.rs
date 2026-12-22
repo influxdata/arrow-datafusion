@@ -21,6 +21,7 @@ use arrow::row::{OwnedRow, Row, RowConverter, Rows, SortField};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 
 use datafusion_common::cast::as_list_array;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
 use datafusion_common::scalar::copy_array_data;
 use datafusion_common::utils::memory::estimate_memory_size;
@@ -34,7 +35,8 @@ use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
     Accumulator, AggregateMetric, AggregateMetricRecorder, AggregateMetrics,
-    AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, Signature, Volatility,
+    AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, Signature,
+    Volatility,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filter_to_nulls;
 use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
@@ -80,6 +82,8 @@ This aggregation function can only mix DISTINCT and ORDER BY if the ordering exp
 pub struct ArrayAgg {
     signature: Signature,
     is_input_pre_ordered: bool,
+    /// See `datafusion.execution.ordered_array_agg_groups_accumulator`.
+    ordered_groups_accumulator: bool,
 }
 
 impl Default for ArrayAgg {
@@ -87,6 +91,7 @@ impl Default for ArrayAgg {
         Self {
             signature: Signature::any(1, Volatility::Immutable),
             is_input_pre_ordered: false,
+            ordered_groups_accumulator: true,
         }
     }
 }
@@ -158,7 +163,19 @@ impl AggregateUDFImpl for ArrayAgg {
         Ok(Some(Arc::new(Self {
             signature: self.signature.clone(),
             is_input_pre_ordered: beneficial_ordering,
+            ordered_groups_accumulator: self.ordered_groups_accumulator,
         })))
+    }
+
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<AggregateUDF> {
+        let enabled = config.execution.ordered_array_agg_groups_accumulator;
+        (enabled != self.ordered_groups_accumulator).then(|| {
+            AggregateUDF::new_from_impl(Self {
+                signature: self.signature.clone(),
+                is_input_pre_ordered: self.is_input_pre_ordered,
+                ordered_groups_accumulator: enabled,
+            })
+        })
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -198,14 +215,23 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn reverse_expr(&self) -> datafusion_expr::ReversedUDAF {
-        datafusion_expr::ReversedUDAF::Reversed(array_agg_udaf())
+        if self.ordered_groups_accumulator {
+            datafusion_expr::ReversedUDAF::Reversed(array_agg_udaf())
+        } else {
+            datafusion_expr::ReversedUDAF::Reversed(Arc::new(
+                AggregateUDF::new_from_impl(Self {
+                    ordered_groups_accumulator: false,
+                    ..Self::default()
+                }),
+            ))
+        }
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
         if args.is_distinct {
             distinct_sort_options(&args).is_ok()
         } else {
-            args.order_bys.is_empty()
+            args.order_bys.is_empty() || self.ordered_groups_accumulator
         }
     }
 
@@ -222,6 +248,19 @@ impl AggregateUDFImpl for ArrayAgg {
                 distinct_sort_options(&args)?,
                 ignore_nulls,
             )));
+        }
+        if let Some(ordering) = LexOrdering::new(args.order_bys.to_vec()) {
+            let ordering_dtypes = ordering
+                .iter()
+                .map(|e| e.expr.data_type(args.schema))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Box::new(OrderedArrayAggGroupsAccumulator::try_new(
+                data_type,
+                &ordering_dtypes,
+                &ordering,
+                args.is_reversed,
+                ignore_nulls,
+            )?));
         }
         Ok(Box::new(ArrayAggGroupsAccumulator::new(
             data_type,
@@ -828,6 +867,460 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
                 .map(|e| e.capacity() * size_of::<(u32, u32)>())
                 .sum::<usize>()
             + self.batch_entries.capacity() * size_of::<Vec<(u32, u32)>>()
+    }
+}
+
+/// One retained row of [`OrderedArrayAggGroupsAccumulator`]: its group and where its
+/// payload is. Its ordering row has the same index in `orderings`.
+#[derive(Debug, Clone, Copy)]
+struct OrderedGroupEntry {
+    group: u32,
+    batch: u32,
+    row: u32,
+}
+
+/// [`GroupsAccumulator`] for `ARRAY_AGG(x ORDER BY ...)` without `DISTINCT`.
+///
+/// The rows of all groups share one [`RowConverter`] and one [`Rows`] of encoded
+/// orderings, and payloads stay in the batches they arrived in. A group's rows are
+/// sorted when it is emitted, by ordering and then by arrival, which is the order
+/// [`OrderSensitiveArrayAggAccumulator`] gives one group.
+#[derive(Debug)]
+struct OrderedArrayAggGroupsAccumulator {
+    datatype: DataType,
+    ordering_fields: Fields,
+    converter: RowConverter,
+    reverse: bool,
+    ignore_nulls: bool,
+    /// Payload arrays that entries point into.
+    batches: Vec<ArrayRef>,
+    /// The encoded ordering of entry `i` is row `i`.
+    orderings: Rows,
+    entries: Vec<OrderedGroupEntry>,
+    num_groups: usize,
+}
+
+impl OrderedArrayAggGroupsAccumulator {
+    fn try_new(
+        datatype: DataType,
+        ordering_dtypes: &[DataType],
+        ordering_req: &LexOrdering,
+        reverse: bool,
+        ignore_nulls: bool,
+    ) -> Result<Self> {
+        let ordering_fields =
+            Fields::from(ordering_fields(ordering_req, ordering_dtypes));
+        let converter = RowConverter::new(
+            ordering_dtypes
+                .iter()
+                .zip(ordering_req.iter())
+                .map(|(data_type, sort_expr)| {
+                    SortField::new_with_options(data_type.clone(), sort_expr.options)
+                })
+                .collect(),
+        )?;
+        let orderings = converter.empty_rows(0, 0);
+        Ok(Self {
+            datatype,
+            ordering_fields,
+            converter,
+            reverse,
+            ignore_nulls,
+            batches: vec![],
+            orderings,
+            entries: vec![],
+            num_groups: 0,
+        })
+    }
+
+    /// Retains the rows `selected` of `payload` (all of them if `None`), the `i`th of
+    /// them in group `groups[i]`, with the ordering `orderings` of the selected rows.
+    fn append(
+        &mut self,
+        payload: ArrayRef,
+        orderings: &[ArrayRef],
+        selected: Option<&[u32]>,
+        groups: impl Iterator<Item = usize>,
+    ) -> Result<()> {
+        self.converter.append(&mut self.orderings, orderings)?;
+        let batch = u32::try_from(self.batches.len())
+            .map_err(|_| internal_datafusion_err!("too many array_agg batches"))?;
+        let rows = Either::Left(0..payload.len() as u32);
+        let rows = match selected {
+            Some(selected) => Either::Right(selected.iter().copied()),
+            None => rows,
+        };
+        self.entries
+            .extend(groups.zip(rows).map(|(group, row)| OrderedGroupEntry {
+                group: group as u32,
+                batch,
+                row,
+            }));
+        self.batches.push(payload);
+        assert_eq_or_internal_err!(
+            self.entries.len(),
+            self.orderings.num_rows(),
+            "ordered array_agg entries and orderings must have equal lengths"
+        );
+        Ok(())
+    }
+
+    /// The entries of groups `0..emit_groups` in output order and each group's count.
+    fn sorted_entries(&self, emit_groups: usize) -> (Vec<u32>, Vec<usize>) {
+        let mut counts = vec![0u32; emit_groups];
+        for entry in &self.entries {
+            if let Some(count) = counts.get_mut(entry.group as usize) {
+                *count += 1;
+            }
+        }
+        let mut starts = Vec::with_capacity(emit_groups);
+        let mut total = 0;
+        for &count in &counts {
+            starts.push(total);
+            total += count as usize;
+        }
+        let mut order = vec![0; total];
+        let mut next = starts.clone();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(position) = next.get_mut(entry.group as usize) {
+                order[*position] = index;
+                *position += 1;
+            }
+        }
+        for (&start, &count) in starts.iter().zip(&counts) {
+            let group = &mut order[start..start + count as usize];
+            // Stable, so equal orderings keep their arrival order.
+            group.sort_by(|left, right| {
+                self.orderings.row(*left).cmp(&self.orderings.row(*right))
+            });
+            if self.reverse {
+                group.reverse();
+            }
+        }
+        (counts, order)
+    }
+
+    fn payload(&self, order: &[usize]) -> Result<ArrayRef> {
+        if order.is_empty() {
+            return Ok(new_empty_array(&self.datatype));
+        }
+        let sources = self.batches.iter().map(|b| b.as_ref()).collect::<Vec<_>>();
+        let indices = order
+            .iter()
+            .map(|&index| {
+                let entry = self.entries[index];
+                (entry.batch as usize, entry.row as usize)
+            })
+            .collect::<Vec<_>>();
+        Ok(arrow::compute::interleave(&sources, &indices)?)
+    }
+
+    /// Lists of `values` with one list per count, null where `null_empty` and the count
+    /// is 0.
+    fn lists(
+        counts: &[u32],
+        item: DataType,
+        values: ArrayRef,
+        null_empty: bool,
+    ) -> ListArray {
+        let offsets = OffsetBuffer::from_lengths(counts.iter().map(|&c| c as usize));
+        let nulls = null_empty
+            .then(|| NullBuffer::from_iter(counts.iter().map(|&c| c > 0)))
+            .filter(|nulls| nulls.null_count() > 0);
+        let field = Arc::new(Field::new_list_field(item, true));
+        ListArray::new(field, offsets, values, nulls)
+    }
+
+    /// Drops the state of groups `0..emit_groups`, keeping the others' rows and
+    /// renumbering their groups from 0.
+    fn release(&mut self, emit_to: EmitTo, emit_groups: usize) -> Result<()> {
+        let retained = match emit_to {
+            EmitTo::All => vec![],
+            EmitTo::First(_) => self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.group as usize >= emit_groups)
+                .map(|(index, _)| index)
+                .collect(),
+        };
+        if retained.is_empty() {
+            self.batches = vec![];
+            self.orderings = self.converter.empty_rows(0, 0);
+            self.entries = vec![];
+        } else {
+            let payload = self.payload(&retained)?;
+            let mut orderings = self.converter.empty_rows(retained.len(), 0);
+            for &index in &retained {
+                orderings.push(self.orderings.row(index));
+            }
+            let entries = retained
+                .iter()
+                .enumerate()
+                .map(|(row, &index)| OrderedGroupEntry {
+                    group: self.entries[index].group - emit_groups as u32,
+                    batch: 0,
+                    row: row as u32,
+                })
+                .collect();
+            self.batches = vec![payload];
+            self.orderings = orderings;
+            self.entries = entries;
+        }
+        self.num_groups -= emit_groups;
+        Ok(())
+    }
+
+    /// The rows to retain, valid where `opt_filter` passes and, with `ignore_nulls`,
+    /// the payload is not null; `None` for all of them.
+    fn selected(
+        &self,
+        payload: &ArrayRef,
+        opt_filter: Option<&BooleanArray>,
+    ) -> Option<NullBuffer> {
+        let filter_nulls = opt_filter.map(filter_to_nulls);
+        let value_nulls = self.ignore_nulls.then(|| payload.logical_nulls()).flatten();
+        NullBuffer::union(filter_nulls.as_ref(), value_nulls.as_ref())
+    }
+
+    fn emit_groups(&self, emit_to: EmitTo) -> usize {
+        match emit_to {
+            EmitTo::All => self.num_groups,
+            EmitTo::First(n) => n.min(self.num_groups),
+        }
+    }
+}
+
+impl GroupsAccumulator for OrderedArrayAggGroupsAccumulator {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        let [payload, orderings @ ..] = values else {
+            return internal_err!("ordered array_agg expects a payload argument");
+        };
+        self.num_groups = self.num_groups.max(total_num_groups);
+        let payload = if payload.data_type() == &self.datatype {
+            Arc::clone(payload)
+        } else {
+            cast(payload.as_ref(), &self.datatype)?
+        };
+        for column in orderings {
+            assert_eq_or_internal_err!(
+                column.len(),
+                payload.len(),
+                "ordered array_agg payload and ordering columns must have equal lengths"
+            );
+        }
+
+        let Some(selected) = self.selected(&payload, opt_filter) else {
+            return self.append(payload, orderings, None, group_indices.iter().copied());
+        };
+        let selected = selected
+            .valid_indices()
+            .map(|i| i as u32)
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let indices = UInt32Array::from(selected);
+        let orderings = orderings
+            .iter()
+            .map(|column| take_array(column.as_ref(), &indices, None))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let groups = indices
+            .values()
+            .iter()
+            .map(|&row| group_indices[row as usize]);
+        self.append(payload, &orderings, Some(indices.values()), groups)
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let emit_groups = self.emit_groups(emit_to);
+        let (counts, order) = self.sorted_entries(emit_groups);
+        let values = self.payload(&order)?;
+        self.release(emit_to, emit_groups)?;
+        Ok(Arc::new(Self::lists(
+            &counts,
+            self.datatype.clone(),
+            values,
+            true,
+        )))
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let emit_groups = self.emit_groups(emit_to);
+        let (counts, order) = self.sorted_entries(emit_groups);
+        let values = self.payload(&order)?;
+        let mut columns = self
+            .converter
+            .convert_rows(order.iter().map(|&index| self.orderings.row(index)))?;
+        // RowConverter decodes dictionaries to their values; the state keeps the
+        // declared types.
+        for (column, field) in columns.iter_mut().zip(&self.ordering_fields) {
+            if column.data_type() != field.data_type() {
+                *column = cast(column.as_ref(), field.data_type())?;
+            }
+        }
+        let orderings = Arc::new(StructArray::try_new_with_length(
+            self.ordering_fields.clone(),
+            columns,
+            None,
+            order.len(),
+        )?);
+        self.release(emit_to, emit_groups)?;
+        let payload = Self::lists(&counts, self.datatype.clone(), values, true);
+        let orderings = Self::lists(
+            &counts,
+            DataType::Struct(self.ordering_fields.clone()),
+            orderings,
+            false,
+        );
+        Ok(vec![Arc::new(payload), Arc::new(orderings)])
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        let [payloads, orderings] = values else {
+            return exec_err!("ordered array_agg expects two state arrays");
+        };
+        self.num_groups = self.num_groups.max(total_num_groups);
+        let payloads = as_list_array(payloads.as_ref())?;
+        let orderings = as_list_array(orderings.as_ref())?;
+        assert_eq_or_internal_err!(
+            payloads.len(),
+            orderings.len(),
+            "ordered array_agg payload and ordering states must have equal outer lengths"
+        );
+        let ordering_struct = orderings.values().as_struct_opt().ok_or_else(|| {
+            internal_datafusion_err!(
+                "ordered array_agg ordering state must contain Struct values"
+            )
+        })?;
+
+        let mut payload_rows = vec![];
+        let mut ordering_rows = vec![];
+        let mut groups = vec![];
+        for (row, &group) in group_indices.iter().enumerate() {
+            let length = |list: &ListArray| {
+                if list.is_null(row) {
+                    0
+                } else {
+                    list.value_length(row) as usize
+                }
+            };
+            let (payload_len, ordering_len) = (length(payloads), length(orderings));
+            if payload_len != ordering_len {
+                return exec_err!(
+                    "ordered array_agg payload and ordering state lengths differ at row {row}: {payload_len} vs {ordering_len}"
+                );
+            }
+            let payload_start = payloads.value_offsets()[row] as u32;
+            let ordering_start = orderings.value_offsets()[row] as u32;
+            payload_rows.extend(payload_start..payload_start + payload_len as u32);
+            ordering_rows.extend(ordering_start..ordering_start + ordering_len as u32);
+            groups.extend(std::iter::repeat_n(group, payload_len));
+        }
+        if payload_rows.is_empty() {
+            return Ok(());
+        }
+
+        let contiguous = ordering_rows
+            .iter()
+            .zip(ordering_rows[0]..)
+            .all(|(&row, expected)| row == expected);
+        let ordering_columns = if contiguous {
+            ordering_struct
+                .columns()
+                .iter()
+                .map(|column| {
+                    column.slice(ordering_rows[0] as usize, ordering_rows.len())
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let indices = UInt32Array::from(ordering_rows);
+            ordering_struct
+                .columns()
+                .iter()
+                .map(|column| take_array(column.as_ref(), &indices, None))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        self.append(
+            Arc::clone(payloads.values()),
+            &ordering_columns,
+            Some(&payload_rows),
+            groups.into_iter(),
+        )
+    }
+
+    /// One state row per input row: a one-value payload list with its ordering, or a
+    /// null payload and an empty ordering list for a row that is not retained.
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let [payload, orderings @ ..] = values else {
+            return internal_err!("ordered array_agg expects a payload argument");
+        };
+        let payload = if payload.data_type() == &self.datatype {
+            Arc::clone(payload)
+        } else {
+            cast(payload.as_ref(), &self.datatype)?
+        };
+        let selected = self.selected(&payload, opt_filter);
+        let (lengths, payload, orderings) = match &selected {
+            None => (vec![1; payload.len()], payload, orderings.to_vec()),
+            Some(selected) => {
+                let indices = UInt32Array::from_iter_values(
+                    selected.valid_indices().map(|i| i as u32),
+                );
+                let take =
+                    |column: &ArrayRef| take_array(column.as_ref(), &indices, None);
+                (
+                    selected.iter().map(usize::from).collect(),
+                    take(&payload)?,
+                    orderings
+                        .iter()
+                        .map(take)
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                )
+            }
+        };
+        let counts = lengths.iter().map(|&l| l as u32).collect::<Vec<_>>();
+        let rows = payload.len();
+        let orderings = Arc::new(StructArray::try_new_with_length(
+            self.ordering_fields.clone(),
+            orderings,
+            None,
+            rows,
+        )?);
+        let payload = Self::lists(&counts, self.datatype.clone(), payload, true);
+        let orderings = Self::lists(
+            &counts,
+            DataType::Struct(self.ordering_fields.clone()),
+            orderings,
+            false,
+        );
+        Ok(vec![Arc::new(payload), Arc::new(orderings)])
+    }
+
+    fn size(&self) -> usize {
+        self.batches
+            .iter()
+            .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
+            .sum::<usize>()
+            + self.batches.capacity() * size_of::<ArrayRef>()
+            + self.orderings.size()
+            + self.entries.capacity() * size_of::<OrderedGroupEntry>()
+            + self.converter.size()
     }
 }
 
@@ -2203,6 +2696,108 @@ mod tests {
     use datafusion_physical_expr::expressions::Column;
     use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn ordered_groups_accumulator(reverse: bool) -> OrderedArrayAggGroupsAccumulator {
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("ts", 1)) as Arc<dyn PhysicalExpr>,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        OrderedArrayAggGroupsAccumulator::try_new(
+            DataType::Utf8,
+            &[DataType::Int32],
+            &ordering,
+            reverse,
+            false,
+        )
+        .unwrap()
+    }
+
+    fn string_lists(array: &ArrayRef) -> Vec<Option<Vec<Option<String>>>> {
+        let lists = array.as_list::<i32>();
+        (0..lists.len())
+            .map(|row| {
+                lists.is_valid(row).then(|| {
+                    let values = lists.value(row);
+                    as_generic_string_array::<i32>(&values)
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.map(str::to_string))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    fn strings(values: &[&str]) -> Option<Vec<Option<String>>> {
+        Some(values.iter().map(|v| Some(v.to_string())).collect())
+    }
+
+    /// Emitting the first groups keeps the others' rows, renumbered, in arrival order
+    /// among equal orderings, for later rows to join.
+    #[test]
+    fn ordered_groups_accumulator_emits_first_groups_and_keeps_the_rest() -> Result<()> {
+        let mut acc = ordered_groups_accumulator(false);
+        let batch = |values: &[&str], ts: &[i32]| -> Vec<ArrayRef> {
+            vec![
+                Arc::new(arrow::array::StringArray::from(values.to_vec())),
+                Arc::new(Int32Array::from(ts.to_vec())),
+            ]
+        };
+        let filter = BooleanArray::from(vec![true, true, true, false, true]);
+        acc.update_batch(
+            &batch(&["a", "b", "c", "skip", "d"], &[3, 1, 2, 0, 1]),
+            &[0, 1, 1, 0, 2],
+            Some(&filter),
+            3,
+        )?;
+        let first = acc.evaluate(EmitTo::First(1))?;
+        assert_eq!(string_lists(&first), vec![strings(&["a"])]);
+
+        // The former groups 1 and 2 are now 0 and 1; group 2 is new and empty.
+        acc.update_batch(&batch(&["e", "f"], &[1, 0]), &[0, 1], None, 3)?;
+        let rest = acc.evaluate(EmitTo::All)?;
+        assert_eq!(
+            string_lists(&rest),
+            vec![strings(&["b", "e", "c"]), strings(&["f", "d"]), None]
+        );
+        assert!(acc.entries.is_empty() && acc.batches.is_empty());
+        Ok(())
+    }
+
+    /// Reversed state merges as [`OrderSensitiveArrayAggAccumulator`] merges it: the
+    /// partial emits `[c, a, b]` for orderings `[2, 2, 1]`, and the final sorts by
+    /// ordering, then arrival, then reverses.
+    #[test]
+    fn ordered_groups_accumulator_state_round_trips() -> Result<()> {
+        let mut partial = ordered_groups_accumulator(true);
+        partial.update_batch(
+            &[
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c", "d"])),
+                Arc::new(Int32Array::from(vec![2, 1, 2, 5])),
+            ],
+            &[0, 0, 0, 2],
+            None,
+            3,
+        )?;
+        let state = partial.state(EmitTo::All)?;
+        let mut last = ordered_groups_accumulator(true);
+        last.merge_batch(&state, &[1, 1, 0], 2)?;
+        let converted = partial.convert_to_state(
+            &[
+                Arc::new(arrow::array::StringArray::from(vec!["x", "y"])),
+                Arc::new(Int32Array::from(vec![9, 0])),
+            ],
+            Some(&BooleanArray::from(vec![true, false])),
+        )?;
+        last.merge_batch(&converted, &[1, 0], 2)?;
+        let result = last.evaluate(EmitTo::All)?;
+        assert_eq!(
+            string_lists(&result),
+            vec![strings(&["d"]), strings(&["x", "a", "c", "b"])]
+        );
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct CountingMetric(Arc<AtomicUsize>);

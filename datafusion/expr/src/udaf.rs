@@ -13,6 +13,7 @@ use std::vec;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, Statistics, exec_err, not_impl_err};
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::operator::Operator;
@@ -683,6 +684,12 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// If the expression can benefit from existing input ordering, but does
     /// not implement the method, returns an error. Order insensitive and hard
     /// requirement aggregators return `Ok(None)`.
+    /// Returns this function configured for `config`, or `None` when it does not
+    /// depend on the configuration (the default). Called when an aggregate is planned.
+    fn with_updated_config(&self, _config: &ConfigOptions) -> Option<AggregateUDF> {
+        None
+    }
+
     fn with_beneficial_ordering(
         self: Arc<Self>,
         _beneficial_ordering: bool,
@@ -1618,6 +1625,14 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
         args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
         self.inner.create_sliding_accumulator(args)
+    }
+
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<AggregateUDF> {
+        let updated = self.inner.with_updated_config(config)?;
+        Some(AggregateUDF::new_from_impl(AliasedAggregateUDFImpl {
+            inner: Arc::clone(updated.inner()).into(),
+            aliases: self.aliases.clone(),
+        }))
     }
 
     fn with_beneficial_ordering(

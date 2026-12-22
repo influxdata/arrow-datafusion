@@ -552,7 +552,12 @@ impl<'a> LoweredAggregateBuilder<'a> {
         let ignore_nulls = null_treatment.unwrap_or(NullTreatment::RespectNulls)
             == NullTreatment::IgnoreNulls;
 
-        let mut builder = AggregateExprBuilder::new(func.to_owned(), physical_args)
+        let func = execution_props
+            .config_options()
+            .and_then(|config| func.inner().with_updated_config(config))
+            .map(Arc::new)
+            .unwrap_or_else(|| Arc::clone(func));
+        let mut builder = AggregateExprBuilder::new(func, physical_args)
             .order_by(order_bys.clone())
             .schema(Arc::new(physical_input_schema.to_owned()))
             .alias(name)

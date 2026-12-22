@@ -1127,6 +1127,11 @@ config_namespace! {
         /// may differ. Not used when a window state observer is installed.
         pub window_sorted_evaluate_complete_partitions: bool, default = true
 
+        /// When true, `array_agg(x ORDER BY ...)` in a grouped aggregate keeps the rows of
+        /// all groups in one groups accumulator and sorts each group when it is emitted,
+        /// instead of one accumulator per group. Results are unchanged.
+        pub ordered_array_agg_groups_accumulator: bool, default = true
+
         /// Enables the memory-limited fallback for `NestedLoopJoinExec` join
         /// types that emit unmatched left rows in the final output (LEFT, LEFT
         /// SEMI, LEFT ANTI, LEFT MARK, FULL) when the right side has multiple
