@@ -3952,6 +3952,49 @@ mod tests {
     use datafusion_session::QueryPlanner;
     use parking_lot::Mutex as SyncMutex;
 
+    /// `datafusion.execution.ordered_array_agg_groups_accumulator` reaches the planned
+    /// aggregate: grouped `array_agg(x ORDER BY y)` gets a groups accumulator unless it is
+    /// set to false.
+    #[tokio::test]
+    async fn ordered_array_agg_groups_accumulator_follows_the_session() -> Result<()> {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE t(g INT, x INT, y INT) AS VALUES (1, 2, 3)")
+            .await?
+            .collect()
+            .await?;
+        for enabled in [false, true] {
+            ctx.sql(&format!(
+                "SET datafusion.execution.ordered_array_agg_groups_accumulator = {enabled}"
+            ))
+            .await?
+            .collect()
+            .await?;
+            let plan = ctx
+                .sql("SELECT g, array_agg(x ORDER BY y) FROM t GROUP BY g")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let mut supported = vec![];
+            plan.apply(|node| {
+                if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+                    supported.extend(
+                        aggregate
+                            .aggr_expr()
+                            .iter()
+                            .map(|expr| expr.groups_accumulator_supported()),
+                    );
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert!(!supported.is_empty());
+            assert!(
+                supported.iter().all(|&s| s == enabled),
+                "{enabled}: {supported:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Records the root statistics computed with the shared statistics context
     #[derive(Debug)]
     struct ContextCheckingRule {
