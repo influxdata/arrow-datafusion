@@ -46,6 +46,7 @@ use datafusion_physical_plan::operator_statistics::{
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::{
     ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
 };
@@ -2263,4 +2264,103 @@ async fn test_join_selection_skips_real_dynamic_filter_pushdown() -> Result<()> 
     );
 
     Ok(())
+}
+
+/// A [`StatisticsExec`] of one `Int32` column `name` with `rows` and `bytes`.
+fn sized_input(name: &str, rows: usize, bytes: usize) -> Arc<dyn ExecutionPlan> {
+    Arc::new(StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Inexact(bytes),
+            column_statistics: vec![ColumnStatistics::new_unknown()],
+        },
+        Schema::new(vec![Field::new(name, DataType::Int32, false)]),
+    ))
+}
+
+fn partitioned_inner_join(
+    left: Arc<dyn ExecutionPlan>,
+    left_key: &str,
+    right: Arc<dyn ExecutionPlan>,
+    right_key: &str,
+) -> Arc<dyn ExecutionPlan> {
+    let on = vec![(
+        col(left_key, &left.schema()).unwrap(),
+        col(right_key, &right.schema()).unwrap(),
+    )];
+    Arc::new(
+        HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    )
+}
+
+/// The build side of the top join of `plan` once optimized, by its first column.
+fn top_join_build_column(
+    plan: &Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> String {
+    let optimized = JoinSelection::new()
+        .optimize(Arc::clone(plan), config)
+        .unwrap();
+    let mut node = optimized;
+    while !node.is::<HashJoinExec>() {
+        node = Arc::clone(node.children()[0]);
+    }
+    let join = node.downcast_ref::<HashJoinExec>().unwrap();
+    join.left().schema().field(0).name().clone()
+}
+
+/// The shape of a query whose top join joins a union of joins with a scan, with the
+/// estimates a scan that prunes by a tag predicate gives: its stored rows, but its pruned
+/// bytes. Each lower join keeps its small side's 4.4 M estimated rows (33.7 MB), so the union
+/// counts 13.2 M rows against the scan's 5.0 M rows (172.8 MB) and builds from the scan.
+/// Estimating the joins' bytes from their inputs' bytes gives the union 101 MB, and it builds.
+#[test]
+fn join_reordering_estimates_bytes_of_join_outputs() {
+    let union_of_joins = UnionExec::try_new(
+        (0..3)
+            .map(|_| {
+                partitioned_inner_join(
+                    sized_input("k", 4_388_472, 33_724_506),
+                    "k",
+                    sized_input("j", 140_999_097, 23_709_506_675),
+                    "j",
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let scan = sized_input("s", 4_972_439, 172_819_814);
+    let plan = partitioned_inner_join(union_of_joins, "k", scan, "s");
+
+    // By rows (the default): the scan is the smaller side.
+    let mut config = ConfigOptions::new();
+    assert_eq!(top_join_build_column(&plan, &config), "s");
+
+    // By estimated bytes: the union is.
+    config.optimizer.join_reordering_estimate_bytes = true;
+    assert_eq!(top_join_build_column(&plan, &config), "k");
+
+    // A side whose bytes cannot be estimated leaves the choice to the rows.
+    let no_bytes = Arc::new(StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics::new_unknown()],
+        },
+        Schema::new(vec![Field::new("u", DataType::Int32, false)]),
+    ));
+    let plan =
+        partitioned_inner_join(sized_input("b", 1_000_000, 1_000), "b", no_bytes, "u");
+    assert_eq!(top_join_build_column(&plan, &config), "u");
 }

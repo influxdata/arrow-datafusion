@@ -23,10 +23,11 @@ use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::execution_plan::EmissionType;
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
     StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::statistics::StatisticsArgs;
+use datafusion_physical_plan::union::UnionExec;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use std::sync::Arc;
 
@@ -62,8 +63,11 @@ fn get_stats(
 ///    (e.g., intermediate join outputs that would otherwise have `Absent` statistics).
 /// 2. Compare the in-memory sizes of both sides, and place the smaller side on
 ///    the left (build) side.
-/// 3. If in-memory byte sizes are unavailable, fall back to row counts.
-/// 4. Do not reorder the join if neither statistic is available, or if
+/// 3. With `datafusion.optimizer.join_reordering_estimate_bytes`, a side without a byte
+///    size, such as a join's output, gets one estimated from its inputs' byte sizes (see
+///    [`estimated_bytes`]).
+/// 4. If in-memory byte sizes are unavailable, fall back to row counts.
+/// 5. Do not reorder the join if neither statistic is available, or if
 ///    `datafusion.optimizer.join_reordering` is disabled.
 ///
 /// Used configurations
@@ -75,6 +79,18 @@ pub(crate) fn should_swap_join_order(
 ) -> Result<bool> {
     if !context.config_options().optimizer.join_reordering {
         return Ok(false);
+    }
+
+    if context
+        .config_options()
+        .optimizer
+        .join_reordering_estimate_bytes
+        && let (Some(l), Some(r)) = (
+            estimated_bytes(left, context)?,
+            estimated_bytes(right, context)?,
+        )
+    {
+        return Ok(l > r);
     }
 
     let left_stats = get_stats(left, context)?;
@@ -95,6 +111,76 @@ pub(crate) fn should_swap_join_order(
             _ => Ok(false),
         },
     }
+}
+
+/// The in-memory size of `plan`'s output, for choosing a join's build side when its
+/// statistics have no `total_byte_size`, as a join's output has none.
+///
+/// It is derived from the byte sizes of the inputs, which are often closer to the rows read
+/// than the row counts: a scan that prunes by predicate may report its stored rows but its
+/// pruned bytes. A join estimates its output from its inputs' bytes as its row estimate does
+/// from their rows, with no distinct counts: the smaller input for an inner join, the preserved
+/// side for an outer, semi or anti join. A union adds its inputs. An operator with one input
+/// scales its input's bytes by the ratio of its output rows to its input rows, at most 1.
+/// `None` when an input's size cannot be estimated.
+///
+/// Only the choice of build side reads this; the plan's statistics are unchanged.
+fn estimated_bytes(
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &dyn PhysicalOptimizerContext,
+) -> Result<Option<usize>> {
+    let stats = get_stats(plan, context)?;
+    if let Some(bytes) = stats.total_byte_size.get_value() {
+        return Ok(Some(*bytes));
+    }
+    let join = if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        Some((*join.join_type(), join.left(), join.right()))
+    } else {
+        plan.downcast_ref::<SortMergeJoinExec>()
+            .map(|join| (join.join_type(), join.left(), join.right()))
+    };
+    if let Some((join_type, left, right)) = join {
+        let (Some(l), Some(r)) = (
+            estimated_bytes(left, context)?,
+            estimated_bytes(right, context)?,
+        ) else {
+            return Ok(None);
+        };
+        return Ok(Some(match join_type {
+            JoinType::Inner => l.min(r),
+            JoinType::Left
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+            | JoinType::LeftMark => l,
+            JoinType::Right
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+            | JoinType::RightMark => r,
+            JoinType::Full => l.saturating_add(r),
+        }));
+    }
+    if plan.is::<UnionExec>() {
+        let mut total = 0usize;
+        for child in plan.children() {
+            let Some(bytes) = estimated_bytes(child, context)? else {
+                return Ok(None);
+            };
+            total = total.saturating_add(bytes);
+        }
+        return Ok(Some(total));
+    }
+    let [child] = plan.children()[..] else {
+        return Ok(None);
+    };
+    let Some(bytes) = estimated_bytes(child, context)? else {
+        return Ok(None);
+    };
+    let input_rows = get_stats(child, context)?.num_rows;
+    let ratio = match (stats.num_rows.get_value(), input_rows.get_value()) {
+        (Some(&out), Some(&input)) if input > 0 => (out as f64 / input as f64).min(1.0),
+        _ => 1.0,
+    };
+    Ok(Some((bytes as f64 * ratio) as usize))
 }
 
 fn supports_collect_by_thresholds(

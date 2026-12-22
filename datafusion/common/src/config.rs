@@ -1936,6 +1936,13 @@ config_namespace! {
         /// query is used.
         pub join_reordering: bool, default = true
 
+        /// When set to true, a join input without a byte size in its statistics,
+        /// such as the output of another join, gets one estimated from the byte
+        /// sizes of its own inputs when choosing the build side, so the sides
+        /// are compared by bytes rather than rows. Only the choice of build side
+        /// reads the estimate.
+        pub join_reordering_estimate_bytes: bool, default = false
+
         /// (Deprecated) Ignored: the physical plan optimizer always consults the
         /// session's pluggable `StatisticsRegistry` (register providers on the
         /// `SessionState`; with none it is a no-op).
