@@ -636,12 +636,78 @@ fn ordered_array_agg_wide_utf8_benchmark(c: &mut Criterion) {
     );
 }
 
+/// `array_agg(value ORDER BY ordering)` grouped: four batches of 8,192 random rows over
+/// `num_groups` groups, through the groups accumulator and through the per-group adapter.
+fn ordered_array_agg_groups_benchmark(c: &mut Criterion) {
+    let fixture = Arc::new(OrderedArrayAggBenchFixture::new(&DataType::Int64, false));
+    let args = || AccumulatorArgs {
+        return_field: Arc::clone(&fixture.return_field),
+        schema: &fixture.schema,
+        expr_fields: std::slice::from_ref(&fixture.value_field),
+        ignore_nulls: false,
+        order_bys: std::slice::from_ref(&fixture.order_by),
+        is_reversed: false,
+        name: "array_agg(value ORDER BY ordering)",
+        is_distinct: false,
+        exprs: std::slice::from_ref(&fixture.value_expr),
+    };
+    let mut rng = StdRng::seed_from_u64(42);
+    let batches = (0..4)
+        .map(|_| {
+            let values =
+                Arc::new(create_primitive_array::<Int64Type>(8192, 0.0)) as ArrayRef;
+            let ordering = Arc::new(Int64Array::from_iter_values(
+                (0..8192).map(|_| rng.random_range(0..1_000_000)),
+            )) as ArrayRef;
+            [values, ordering]
+        })
+        .collect::<Vec<_>>();
+    for num_groups in [100, 4096, 16384] {
+        let groups = (0..batches.len())
+            .map(|_| {
+                (0..8192)
+                    .map(|_| rng.random_range(0..num_groups))
+                    .collect::<Vec<usize>>()
+            })
+            .collect::<Vec<_>>();
+        let run = |acc: &mut dyn GroupsAccumulator| {
+            for (batch, groups) in batches.iter().zip(&groups) {
+                acc.update_batch(batch, groups, None, num_groups).unwrap();
+            }
+            acc.evaluate(EmitTo::All).unwrap()
+        };
+        c.bench_function(
+            &format!("ordered_array_agg groups {num_groups} groups, 4x8192 rows"),
+            |b| {
+                b.iter(|| {
+                    let mut acc =
+                        fixture.array_agg.create_groups_accumulator(args()).unwrap();
+                    black_box(run(acc.as_mut()))
+                })
+            },
+        );
+        c.bench_function(
+            &format!("ordered_array_agg adapter {num_groups} groups, 4x8192 rows"),
+            |b| {
+                b.iter(|| {
+                    let fixture = Arc::clone(&fixture);
+                    let mut acc = GroupsAccumulatorAdapter::new(move || {
+                        Ok(fixture.create_accumulator())
+                    });
+                    black_box(run(&mut acc))
+                })
+            },
+        );
+    }
+}
+
 criterion_group!(
     benches,
     array_agg_benchmark,
     distinct_array_agg_benchmark,
     distinct_array_agg_groups_benchmark,
     ordered_array_agg_benchmark,
-    ordered_array_agg_wide_utf8_benchmark
+    ordered_array_agg_wide_utf8_benchmark,
+    ordered_array_agg_groups_benchmark
 );
 criterion_main!(benches);
