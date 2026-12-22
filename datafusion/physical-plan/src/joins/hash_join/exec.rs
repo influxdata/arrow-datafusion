@@ -1732,6 +1732,7 @@ impl ExecutionPlan for HashJoinExec {
                     not_in,
                     array_map_created_count,
                     BuildMode::Ordinary,
+                    1,
                 ))
             })?,
             (None, PartitionMode::Partitioned) => {
@@ -1754,6 +1755,7 @@ impl ExecutionPlan for HashJoinExec {
                     not_in,
                     array_map_created_count,
                     BuildMode::Ordinary,
+                    self.left.output_partitioning().partition_count(),
                 ))
             }
             (None, PartitionMode::Auto) => {
@@ -3076,6 +3078,7 @@ async fn collect_left_input(
     not_in: Option<NotIn>,
     array_map_created_count: Count,
     mode: BuildMode,
+    in_list_partitions: usize,
 ) -> Result<JoinLeftData> {
     let schema = left_stream.schema();
     let prepared = mode == BuildMode::Prepared;
@@ -3169,6 +3172,7 @@ async fn collect_left_input(
         not_in,
         &array_map_created_count,
         prepared,
+        in_list_partitions,
     )
 }
 
@@ -3200,6 +3204,7 @@ fn build_in_memory(
     not_in: Option<NotIn>,
     array_map_created_count: &Count,
     prepared: bool,
+    in_list_partitions: usize,
 ) -> Result<JoinLeftData> {
     let is_phj_candidate = is_perfect_hash_join_candidate(on_left, schema)?;
 
@@ -3345,13 +3350,22 @@ fn build_in_memory(
             .map(|arr| arr.get_array_memory_size())
             .sum::<usize>();
 
+        // The partitions of a partitioned build share the limits: their filters are
+        // merged into one IN list only when all the lists together fit them, and an IN
+        // list that does not fit is turned back into a hash table while every probe
+        // stream waits on the filter. A partition past its share of the limits builds
+        // its hash table's pruning bitmap now, in parallel with the others.
+        let in_list_partitions = in_list_partitions.max(1);
         let pushdown_inlist = !left_values.is_empty()
             && !left_values[0].is_empty()
-            && estimated_size <= config.optimizer.hash_join_inlist_pushdown_max_size
+            && estimated_size
+                <= config.optimizer.hash_join_inlist_pushdown_max_size
+                    / in_list_partitions
             && map.num_of_distinct_key()
                 <= config
                     .optimizer
-                    .hash_join_inlist_pushdown_max_distinct_values;
+                    .hash_join_inlist_pushdown_max_distinct_values
+                    / in_list_partitions;
 
         if pushdown_inlist
             && let Some(in_list_values) = build_struct_inlist_values(&left_values)?
@@ -4268,6 +4282,18 @@ mod tests {
     async fn collect_float_build(
         keys: ArrayRef,
     ) -> Result<(JoinLeftData, BuildProbeJoinMetrics)> {
+        collect_build(keys, false, ConfigOptions::default(), 1).await
+    }
+
+    /// Collects a single-column build side keyed on that column, one of
+    /// `in_list_partitions` partitions, computing its dynamic filter when
+    /// `dynamic_filter` is set.
+    async fn collect_build(
+        keys: ArrayRef,
+        dynamic_filter: bool,
+        config: ConfigOptions,
+        in_list_partitions: usize,
+    ) -> Result<(JoinLeftData, BuildProbeJoinMetrics)> {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "f",
             keys.data_type().clone(),
@@ -4287,15 +4313,41 @@ mod tests {
             MemoryConsumer::new("HashJoinInput").register(&pool),
             false,
             1,
-            false,
-            Arc::new(ConfigOptions::default()),
+            dynamic_filter,
+            Arc::new(config),
             NullEquality::NullEqualsNothing,
             None,
             Count::new(),
             BuildMode::Ordinary,
+            in_list_partitions,
         )
         .await?;
         Ok((left_data, metrics))
+    }
+
+    /// The partitions of a partitioned build share the IN list limit: a
+    /// partition whose list would fit alone but not beside the others builds a
+    /// hash lookup, as the merged filter would be one.
+    #[tokio::test]
+    async fn partitioned_builds_share_the_in_list_limit() -> Result<()> {
+        let mut config = ConfigOptions::default();
+        config
+            .optimizer
+            .hash_join_inlist_pushdown_max_distinct_values = 8;
+        let keys = || Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+        let strategy = |data: &JoinLeftData| match data.membership() {
+            PushdownStrategy::InList(_) => "in_list",
+            PushdownStrategy::Map(..) => "map",
+            PushdownStrategy::Empty => "empty",
+        };
+
+        let (alone, _) = collect_build(keys(), true, config.clone(), 1).await?;
+        assert_eq!(strategy(&alone), "in_list");
+        let (of_two, _) = collect_build(keys(), true, config.clone(), 2).await?;
+        assert_eq!(strategy(&of_two), "in_list");
+        let (of_four, _) = collect_build(keys(), true, config, 4).await?;
+        assert_eq!(strategy(&of_four), "map");
+        Ok(())
     }
 
     /// The stored build keys have `-0.0` rewritten to `+0.0`, while the build
