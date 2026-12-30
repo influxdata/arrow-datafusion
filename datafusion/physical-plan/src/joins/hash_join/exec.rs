@@ -19,7 +19,9 @@ use crate::filter_pushdown::{
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
-use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
+use crate::joins::hash_join::inlist_builder::{
+    build_struct_inlist_values, build_struct_inlist_values_with_duplicates,
+};
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::shared_bounds::{
     ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
@@ -3353,9 +3355,17 @@ fn build_in_memory(
                     .optimizer
                     .hash_join_inlist_pushdown_max_distinct_values;
 
-        if pushdown_inlist
-            && let Some(in_list_values) = build_struct_inlist_values(&left_values)?
-        {
+        let in_list_values = if !pushdown_inlist {
+            None
+        } else if prepared {
+            // The list of a prepared build borrows the admitted key buffers, so
+            // it keeps one entry for each build row.
+            build_struct_inlist_values_with_duplicates(&left_values)?
+        } else {
+            build_struct_inlist_values(&left_values)?
+        };
+
+        if let Some(in_list_values) = in_list_values {
             PushdownStrategy::InList(in_list_values)
         } else {
             // Past the InList threshold use a bucket bitmap for container pruning.
