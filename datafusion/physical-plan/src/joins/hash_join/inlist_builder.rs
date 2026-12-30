@@ -48,6 +48,15 @@ pub(super) fn build_struct_fields(data_types: &[DataType]) -> Result<Fields> {
 pub(super) fn build_struct_inlist_values(
     join_key_arrays: &[ArrayRef],
 ) -> Result<Option<ArrayRef>> {
+    build_struct_inlist_values_with_duplicates(join_key_arrays)?
+        .map(dedup_inlist_values)
+        .transpose()
+}
+
+/// Builds InList values that share the buffers of `join_key_arrays`, one for each row.
+pub(super) fn build_struct_inlist_values_with_duplicates(
+    join_key_arrays: &[ArrayRef],
+) -> Result<Option<ArrayRef>> {
     // Build the source array/struct
     let source_array: ArrayRef = if join_key_arrays.len() == 1 {
         // Single column: use directly
@@ -71,7 +80,7 @@ pub(super) fn build_struct_inlist_values(
         Arc::new(StructArray::from(arrays_with_fields))
     };
 
-    Ok(Some(dedup_inlist_values(source_array)?))
+    Ok(Some(source_array))
 }
 
 /// Removes duplicate entries from an `IN` list value array, preserving first-occurrence order.
