@@ -13,7 +13,7 @@ use arrow::datatypes::SchemaRef;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 
 /// A logically contiguous batch backed by a sequence of [`RecordBatch`]es
-/// that share one schema. Methods on this struct accept global row indices.
+/// that share the same fields. Methods on this struct accept global row indices.
 ///
 /// # Example
 /// ```text
@@ -57,15 +57,19 @@ pub(crate) struct LogicalBatch {
 }
 
 impl LogicalBatch {
-    /// Creates a logical batch from `batches`, which must all have `schema`.
+    /// Creates a logical batch from `batches`, which must all have the fields of
+    /// `schema`. Schema-level metadata may differ.
     ///
     /// # Errors
     ///
-    /// Returns an execution error if a batch has a different schema or the
+    /// Returns an execution error if a batch has different fields or the
     /// total row count overflows.
     pub(crate) fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Result<Self> {
-        if batches.iter().any(|batch| batch.schema() != schema) {
-            return exec_err!("LogicalBatch input batches must have the same schema");
+        if batches
+            .iter()
+            .any(|batch| batch.schema_ref().fields() != schema.fields())
+        {
+            return exec_err!("LogicalBatch input batches must have the same fields");
         }
         let segments: Vec<RecordBatch> = batches
             .into_iter()
@@ -714,6 +718,46 @@ mod tests {
                 Err(DataFusionError::Execution(_))
             ));
         }
+    }
+
+    #[test]
+    fn schema_metadata_may_differ() {
+        let with_metadata = |table: &str, batch: RecordBatch| {
+            let fields = schema().fields().clone();
+            let schema = Schema::new_with_metadata(fields, [("table", table)]);
+            batch.with_schema(Arc::new(schema)).unwrap()
+        };
+        let batches = vec![
+            with_metadata("t1", batch(0..2)),
+            with_metadata("t2", batch(2..4)),
+        ];
+        let schema = batches[0].schema();
+        let expected = concat_batches(&schema, &batches).unwrap();
+
+        let logical_batch = LogicalBatch::new(Arc::clone(&schema), batches).unwrap();
+        assert_eq!(logical_batch.schema(), schema);
+        assert_eq!(logical_batch.slice(0, 4).unwrap(), expected);
+        let indices = logical_batch.row_indices([3, 0]).unwrap();
+        assert_eq!(
+            logical_batch
+                .take_column(0, &indices)
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values(),
+            &[3, 0]
+        );
+    }
+
+    #[test]
+    fn fields_must_match() {
+        let nullable = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        assert!(matches!(
+            LogicalBatch::new(nullable, vec![batch(0..1)]),
+            Err(DataFusionError::Execution(_))
+        ));
     }
 
     #[test]
